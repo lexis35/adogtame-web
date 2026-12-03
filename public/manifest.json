@@ -1,0 +1,25 @@
+{
+  "name": "ADOGTAME - Adopción de Perritos",
+  "short_name": "ADOGTAME",
+  "description": "Plataforma de adopción responsable de perritos",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFF4E6",
+  "theme_color": "#F28C38",
+  "icons": [
+    {
+      "src": "/img/icono-app.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/img/icono-app.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
