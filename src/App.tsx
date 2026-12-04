@@ -12,17 +12,34 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  query,
+  where,
 } from "firebase/firestore";
-import { db } from "./firebase";
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signOut,
+  type User,
+} from "firebase/auth";
+import { db, auth } from "./firebase";
 import styles from "./styles.module.css";
 
-type Rol = "usuario" | "admin";
+type ModoVista = "usuario" | "admin";
 type VistaUsuario = "inicio" | "galeria" | "formulario" | "seguimiento";
 type VistaAdmin = "resumen" | "perritos" | "solicitudes" | "visitas";
 
 type EstadoPerrito = "Disponible" | "En proceso" | "Adoptado";
 type EstadoSolicitud = "Recibida" | "En Revisión" | "Aprobada" | "Rechazada";
 type EstadoVisita = "Pendiente" | "Confirmada" | "Completada" | "Cancelada";
+
+interface PerfilUsuario {
+  uid: string;
+  nombre: string;
+  correo: string;
+  rol: "usuario" | "admin";
+  creadoEn?: number;
+}
 
 interface Perrito {
   id: number;
@@ -47,6 +64,7 @@ interface BorradorFormulario {
 
 interface SolicitudAdopcion {
   folio: string;
+  uid: string;
   fechaCreacion: string;
   creadoEn: number;
   perritoId: number;
@@ -63,6 +81,7 @@ interface SolicitudAdopcion {
 
 interface VisitaAgendada {
   id: number;
+  uid: string;
   visitante: string;
   telefono: string;
   perritoId: number;
@@ -74,6 +93,7 @@ interface VisitaAgendada {
 
 interface RegistroEspera {
   id: number;
+  uid: string;
   nombre: string;
   telefono: string;
   perritoInteres: string;
@@ -87,11 +107,6 @@ interface ClickPaw {
   x: number;
   y: number;
 }
-
-const ADMIN_CRED = {
-  correo: "admin@adogtame.org",
-  password: "admin123",
-};
 
 const crearImagenRespaldo = (nombre: string): string =>
   `data:image/svg+xml;utf8,${encodeURIComponent(`
@@ -169,12 +184,34 @@ const HORARIOS_SUGERIDOS = [
   { label: "05:00 PM", value: "17:00" },
 ];
 
+const traducirErrorAuth = (codigo?: string): string => {
+  switch (codigo) {
+    case "auth/invalid-credential":
+    case "auth/wrong-password":
+    case "auth/user-not-found":
+      return "Correo o contraseña incorrectos.";
+    case "auth/email-already-in-use":
+      return "Ya existe una cuenta registrada con este correo.";
+    case "auth/weak-password":
+      return "La contraseña debe tener al menos 6 caracteres.";
+    case "auth/invalid-email":
+      return "Ingresa un correo electrónico válido.";
+    case "auth/too-many-requests":
+      return "Demasiados intentos. Espera un momento e inténtalo de nuevo.";
+    default:
+      return "No se pudo completar la operación. Verifica tus datos y conexión.";
+  }
+};
+
 export default function App() {
-  // --- ESTADO DE ROLES Y NAVEGACIÓN ---
-  const [rol, setRol] = useState<Rol>("usuario");
-  const [adminAutenticado, setAdminAutenticado] = useState(false);
+  // --- AUTENTICACIÓN Y ROLES ---
+  const [usuarioAuth, setUsuarioAuth] = useState<User | null>(null);
+  const [perfilUsuario, setPerfilUsuario] = useState<PerfilUsuario | null>(null);
+  const [modoVista, setModoVista] = useState<ModoVista>("usuario");
   const [vistaUsuario, setVistaUsuario] = useState<VistaUsuario>("inicio");
   const [vistaAdmin, setVistaAdmin] = useState<VistaAdmin>("resumen");
+
+  const esAdmin = perfilUsuario?.rol === "admin";
 
   // --- DATOS SINCRONIZADOS EN TIEMPO REAL CON FIREBASE ---
   const [perritos, setPerritos] = useState<Perrito[]>([]);
@@ -184,7 +221,49 @@ export default function App() {
   const [cargandoNube, setCargandoNube] = useState(true);
   const [errorFirebase, setErrorFirebase] = useState("");
 
-  // Escucha en tiempo real de las 4 colecciones de Firestore
+  // 1. Escuchar estado de sesión de Firebase Auth
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      setUsuarioAuth(user);
+      if (!user) {
+        setPerfilUsuario(null);
+        setModoVista("usuario");
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
+  // 2. Escuchar el perfil y rol del usuario logueado en usuarios/{uid}
+  useEffect(() => {
+    if (!usuarioAuth) return;
+
+    const unsubPerfil = onSnapshot(
+      doc(db, "usuarios", usuarioAuth.uid),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as PerfilUsuario;
+          setPerfilUsuario(data);
+          if (data.rol !== "admin") {
+            setModoVista("usuario");
+          }
+        } else {
+          setPerfilUsuario({
+            uid: usuarioAuth.uid,
+            nombre: usuarioAuth.displayName || usuarioAuth.email?.split("@")[0] || "Usuario",
+            correo: usuarioAuth.email || "",
+            rol: "usuario",
+          });
+        }
+      },
+      (err) => {
+        console.error("Error leyendo perfil:", err);
+      }
+    );
+
+    return () => unsubPerfil();
+  }, [usuarioAuth]);
+
+  // 3. Escuchar catálogo público de perritos (visible para todos)
   useEffect(() => {
     const unsubPerritos = onSnapshot(
       collection(db, "perritos"),
@@ -200,48 +279,63 @@ export default function App() {
         console.error("Error Firestore (perritos):", error);
         setCargandoNube(false);
         setErrorFirebase(
-          "No se pudo conectar con Firebase. Revisa tus credenciales en src/firebase.ts y las reglas de Firestore."
+          "No se pudo conectar con Firebase. Revisa tus credenciales y reglas de Firestore."
         );
       }
     );
 
-    const unsubSolicitudes = onSnapshot(
-      collection(db, "solicitudes"),
-      (snapshot) => {
-        const lista = snapshot.docs
-          .map((d) => d.data() as SolicitudAdopcion)
-          .sort((a, b) => (b.creadoEn || 0) - (a.creadoEn || 0));
-        setSolicitudes(lista);
-      }
-    );
+    return () => unsubPerritos();
+  }, []);
 
-    const unsubVisitas = onSnapshot(
-      collection(db, "visitas"),
-      (snapshot) => {
-        const lista = snapshot.docs
-          .map((d) => d.data() as VisitaAgendada)
-          .sort((a, b) => b.id - a.id);
-        setVisitas(lista);
-      }
-    );
+  // 4. Escuchar solicitudes, visitas y fila de espera según el rol
+  useEffect(() => {
+    if (!usuarioAuth || !perfilUsuario) {
+      setSolicitudes([]);
+      setVisitas([]);
+      setFilaEspera([]);
+      return;
+    }
 
-    const unsubEspera = onSnapshot(
-      collection(db, "filaEspera"),
-      (snapshot) => {
+    const consultaSolicitudes = esAdmin
+      ? collection(db, "solicitudes")
+      : query(collection(db, "solicitudes"), where("uid", "==", usuarioAuth.uid));
+
+    const consultaVisitas = esAdmin
+      ? collection(db, "visitas")
+      : query(collection(db, "visitas"), where("uid", "==", usuarioAuth.uid));
+
+    const unsubSolicitudes = onSnapshot(consultaSolicitudes, (snapshot) => {
+      const lista = snapshot.docs
+        .map((d) => d.data() as SolicitudAdopcion)
+        .sort((a, b) => (b.creadoEn || 0) - (a.creadoEn || 0));
+      setSolicitudes(lista);
+    });
+
+    const unsubVisitas = onSnapshot(consultaVisitas, (snapshot) => {
+      const lista = snapshot.docs
+        .map((d) => d.data() as VisitaAgendada)
+        .sort((a, b) => b.id - a.id);
+      setVisitas(lista);
+    });
+
+    let unsubEspera = () => {};
+    if (esAdmin) {
+      unsubEspera = onSnapshot(collection(db, "filaEspera"), (snapshot) => {
         const lista = snapshot.docs
           .map((d) => d.data() as RegistroEspera)
           .sort((a, b) => b.id - a.id);
         setFilaEspera(lista);
-      }
-    );
+      });
+    } else {
+      setFilaEspera([]);
+    }
 
     return () => {
-      unsubPerritos();
       unsubSolicitudes();
       unsubVisitas();
       unsubEspera();
     };
-  }, []);
+  }, [usuarioAuth, perfilUsuario, esAdmin]);
 
   // --- ESTADOS VISTA USUARIO ---
   const [indiceCarrusel, setIndiceCarrusel] = useState(0);
@@ -251,7 +345,6 @@ export default function App() {
   const [filtroGenero, setFiltroGenero] = useState("todos");
   const [filtroEstado, setFiltroEstado] = useState("todos");
 
-  // El borrador del formulario sigue siendo local a cada dispositivo
   const [formAdopcion, setFormAdopcion] = useState<BorradorFormulario>(() => {
     try {
       const guardado = localStorage.getItem("adogtame_borrador");
@@ -263,15 +356,29 @@ export default function App() {
     }
   });
 
+  // Autorrellenar nombre y correo del usuario autenticado si están vacíos en el formulario
+  useEffect(() => {
+    if (!perfilUsuario) return;
+    setFormAdopcion((prev) => ({
+      ...prev,
+      nombre: prev.nombre || perfilUsuario.nombre,
+      correo: prev.correo || perfilUsuario.correo,
+    }));
+  }, [perfilUsuario]);
+
   const [folioActivo, setFolioActivo] = useState<string>("");
   const [busquedaFolio, setBusquedaFolio] = useState("");
 
-  // --- ESTADOS DE MODALES ---
-  const [modalLoginAbierto, setModalLoginAbierto] = useState(false);
-  const [loginCorreo, setLoginCorreo] = useState("");
-  const [loginPassword, setLoginPassword] = useState("");
-  const [loginError, setLoginError] = useState("");
+  // --- MODAL DE AUTENTICACIÓN (LOGIN / REGISTRO) ---
+  const [modalAuthAbierto, setModalAuthAbierto] = useState(false);
+  const [modoAuth, setModoAuth] = useState<"login" | "registro">("login");
+  const [authNombre, setAuthNombre] = useState("");
+  const [authCorreo, setAuthCorreo] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authCargando, setAuthCargando] = useState(false);
 
+  // --- MODALES DE VISITA Y FILA DE ESPERA ---
   const [modalVisitaAbierto, setModalVisitaAbierto] = useState(false);
   const hoyISO = new Date().toISOString().split("T")[0];
   const [visitaNombre, setVisitaNombre] = useState("");
@@ -284,7 +391,7 @@ export default function App() {
   const [esperaTelefono, setEsperaTelefono] = useState("");
   const [esperaTamano, setEsperaTamano] = useState("Cualquiera");
 
-  // Modal Admin: Crear o Editar Perrito
+  // --- MODAL ADMIN: CREAR / EDITAR PERRITO ---
   const [modalPerroAdminAbierto, setModalPerroAdminAbierto] = useState(false);
   const [perroEditandoId, setPerroEditandoId] = useState<number | null>(null);
   const [adminPerroNombre, setAdminPerroNombre] = useState("");
@@ -349,7 +456,7 @@ export default function App() {
   useEffect(() => {
     const manejarEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setModalLoginAbierto(false);
+        setModalAuthAbierto(false);
         setModalVisitaAbierto(false);
         setModalEsperaAbierto(false);
         setModalPerroAdminAbierto(false);
@@ -368,49 +475,79 @@ export default function App() {
   const mostrarToast = (texto: string) => setToastMsg(texto);
 
   const navegarUsuario = (vista: VistaUsuario) => {
-    setRol("usuario");
+    setModoVista("usuario");
     setVistaUsuario(vista);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const navegarAdmin = (vista: VistaAdmin) => {
-    setRol("admin");
+    if (!esAdmin) return;
+    setModoVista("admin");
     setVistaAdmin(vista);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // --- AUTENTICACIÓN DE ADMINISTRADOR ---
-  const abrirAccesoAdmin = () => {
-    if (adminAutenticado) {
-      navegarAdmin("resumen");
-      return;
-    }
-    setLoginError("");
-    setModalLoginAbierto(true);
+  // --- FLUJO DE REGISTRO E INICIO DE SESIÓN ---
+  const abrirModalAuth = (modo: "login" | "registro" = "login") => {
+    setModoAuth(modo);
+    setAuthError("");
+    setAuthPassword("");
+    setModalAuthAbierto(true);
   };
 
-  const iniciarSesionAdmin = (e: FormEvent) => {
+  const manejarSubmitAuth = async (e: FormEvent) => {
     e.preventDefault();
-    if (
-      loginCorreo.trim().toLowerCase() === ADMIN_CRED.correo &&
-      loginPassword === ADMIN_CRED.password
-    ) {
-      setAdminAutenticado(true);
-      setModalLoginAbierto(false);
-      setLoginCorreo("");
-      setLoginPassword("");
-      setLoginError("");
-      navegarAdmin("resumen");
-      mostrarToast("Bienvenido al Panel de Administrador 🛡️");
-    } else {
-      setLoginError("Credenciales incorrectas. Revisa el correo y la contraseña.");
+    setAuthError("");
+    setAuthCargando(true);
+
+    try {
+      if (modoAuth === "registro") {
+        const cred = await createUserWithEmailAndPassword(
+          auth,
+          authCorreo.trim(),
+          authPassword
+        );
+        const nuevoPerfil: PerfilUsuario = {
+          uid: cred.user.uid,
+          nombre: authNombre.trim(),
+          correo: authCorreo.trim().toLowerCase(),
+          rol: "usuario",
+          creadoEn: Date.now(),
+        };
+        await setDoc(doc(db, "usuarios", cred.user.uid), nuevoPerfil);
+        mostrarToast(`¡Bienvenido(a), ${nuevoPerfil.nombre}! Cuenta creada 🐾`);
+      } else {
+        await signInWithEmailAndPassword(auth, authCorreo.trim(), authPassword);
+        mostrarToast("Sesión iniciada correctamente 🐾");
+      }
+
+      setModalAuthAbierto(false);
+      setAuthNombre("");
+      setAuthCorreo("");
+      setAuthPassword("");
+    } catch (err) {
+      const codigo = (err as { code?: string })?.code;
+      setAuthError(traducirErrorAuth(codigo));
+    } finally {
+      setAuthCargando(false);
     }
   };
 
-  const cerrarSesionAdmin = () => {
-    setAdminAutenticado(false);
-    navegarUsuario("inicio");
-    mostrarToast("Sesión de administrador cerrada.");
+  const cerrarSesion = async () => {
+    await signOut(auth);
+    setModoVista("usuario");
+    setVistaUsuario("inicio");
+    mostrarToast("Has cerrado sesión.");
+  };
+
+  // Helper para exigir cuenta antes de acciones personales
+  const exigirSesion = (mensaje: string): boolean => {
+    if (!usuarioAuth) {
+      mostrarToast(mensaje);
+      abrirModalAuth("login");
+      return false;
+    }
+    return true;
   };
 
   // --- ANIMACIÓN DE PATA NEGRA AL HACER CLIC ---
@@ -437,7 +574,7 @@ export default function App() {
     }, 580);
   };
 
-  // --- ACCIONES DE USUARIO (ESCRITURA EN FIRESTORE) ---
+  // --- ACCIONES DE USUARIO ---
   const seleccionarPerrito = (perro: Perrito) => {
     setPerritoSeleccionadoId(perro.id);
     mostrarToast(`Seleccionaste a ${perro.nombre} (${perro.estado})`);
@@ -446,12 +583,26 @@ export default function App() {
   const seleccionarYAdoptar = (perro: Perrito) => {
     if (perro.estado === "Adoptado") {
       setPerritoSeleccionadoId(perro.id);
-      setModalEsperaAbierto(true);
-      mostrarToast(`${perro.nombre} ya fue adoptado. Puedes unirte a la fila de espera.`);
+      if (exigirSesion("Inicia sesión para unirte a la fila de espera.")) {
+        setEsperaNombre(perfilUsuario?.nombre || "");
+        setModalEsperaAbierto(true);
+      }
       return;
     }
     setPerritoSeleccionadoId(perro.id);
     navegarUsuario("formulario");
+  };
+
+  const abrirVisita = () => {
+    if (!exigirSesion("Inicia sesión o crea una cuenta para agendar una visita.")) return;
+    setVisitaNombre(perfilUsuario?.nombre || "");
+    setModalVisitaAbierto(true);
+  };
+
+  const abrirEspera = () => {
+    if (!exigirSesion("Inicia sesión o crea una cuenta para unirte a la fila de espera.")) return;
+    setEsperaNombre(perfilUsuario?.nombre || "");
+    setModalEsperaAbierto(true);
   };
 
   const acariciarPerrito = () => {
@@ -468,6 +619,9 @@ export default function App() {
 
   const enviarAdopcion = async (e: FormEvent) => {
     e.preventDefault();
+    if (!exigirSesion("Inicia sesión o regístrate para enviar tu solicitud.")) return;
+    if (!usuarioAuth) return;
+
     if (!perritoSeleccionado) {
       mostrarToast("Primero selecciona un perrito en la galería.");
       return;
@@ -480,6 +634,7 @@ export default function App() {
     const nuevoFolio = `ADG-${String(Date.now()).slice(-5)}`;
     const nuevaSolicitud: SolicitudAdopcion = {
       folio: nuevoFolio,
+      uid: usuarioAuth.uid,
       fechaCreacion: hoyISO,
       creadoEn: Date.now(),
       perritoId: perritoSeleccionado.id,
@@ -497,7 +652,7 @@ export default function App() {
     try {
       await setDoc(doc(db, "solicitudes", nuevoFolio), nuevaSolicitud);
       setFolioActivo(nuevoFolio);
-      mostrarToast(`¡Solicitud enviada a la nube! Folio: ${nuevoFolio} 🐾`);
+      mostrarToast(`¡Solicitud enviada! Folio: ${nuevoFolio} 🐾`);
       navegarUsuario("seguimiento");
     } catch (err) {
       console.error(err);
@@ -507,10 +662,11 @@ export default function App() {
 
   const confirmarVisita = async (e: FormEvent) => {
     e.preventDefault();
-    if (!perritoSeleccionado) return;
+    if (!usuarioAuth || !perritoSeleccionado) return;
 
     const nuevaVisita: VisitaAgendada = {
       id: Date.now(),
+      uid: usuarioAuth.uid,
       visitante: visitaNombre.trim(),
       telefono: visitaTelefono.trim(),
       perritoId: perritoSeleccionado.id,
@@ -522,7 +678,6 @@ export default function App() {
 
     try {
       await setDoc(doc(db, "visitas", String(nuevaVisita.id)), nuevaVisita);
-      setVisitaNombre("");
       setVisitaTelefono("");
       setModalVisitaAbierto(false);
       mostrarToast(
@@ -536,8 +691,11 @@ export default function App() {
 
   const registrarFilaEspera = async (e: FormEvent) => {
     e.preventDefault();
+    if (!usuarioAuth) return;
+
     const nuevoRegistro: RegistroEspera = {
       id: Date.now(),
+      uid: usuarioAuth.uid,
       nombre: esperaNombre.trim(),
       telefono: esperaTelefono.trim(),
       perritoInteres: perritoSeleccionado ? perritoSeleccionado.nombre : "General",
@@ -548,7 +706,6 @@ export default function App() {
 
     try {
       await setDoc(doc(db, "filaEspera", String(nuevoRegistro.id)), nuevoRegistro);
-      setEsperaNombre("");
       setEsperaTelefono("");
       setModalEsperaAbierto(false);
       mostrarToast("Te registramos en la fila de espera del refugio 💛");
@@ -566,7 +723,7 @@ export default function App() {
       setFolioActivo(encontrada.folio);
       mostrarToast(`Mostrando seguimiento del folio ${encontrada.folio}`);
     } else {
-      mostrarToast(`No se encontró ninguna solicitud con el folio "${limpio}".`);
+      mostrarToast(`No se encontró el folio "${limpio}" en tu cuenta.`);
     }
   };
 
@@ -613,7 +770,6 @@ export default function App() {
     setModalPerroAdminAbierto(true);
   };
 
-  // Compresión optimizada (600px / 0.75) para quedar muy por debajo del límite de 1 MB de Firestore
   const manejarArchivoImagenAdmin = (e: ChangeEvent<HTMLInputElement>) => {
     const archivo = e.target.files?.[0];
     if (!archivo) return;
@@ -661,13 +817,13 @@ export default function App() {
       await setDoc(doc(db, "perritos", String(idFinal)), datosPerro);
       mostrarToast(
         perroEditandoId !== null
-          ? `Ficha de ${datosPerro.nombre} actualizada en la nube ✅`
-          : `¡${datosPerro.nombre} publicado para todos los dispositivos! 🐾`
+          ? `Ficha de ${datosPerro.nombre} actualizada ✅`
+          : `¡${datosPerro.nombre} publicado en el catálogo! 🐾`
       );
       setModalPerroAdminAbierto(false);
     } catch (err) {
       console.error(err);
-      mostrarToast("Error al guardar. Intenta con una foto más ligera.");
+      mostrarToast("Error al guardar. Verifica tus permisos de administrador.");
     }
   };
 
@@ -696,7 +852,6 @@ export default function App() {
     }
   };
 
-  // Regla de negocio: actualizar solicitud sincroniza al perrito en Firestore
   const actualizarSolicitudAdmin = async (
     solicitud: SolicitudAdopcion,
     nuevoEstado: EstadoSolicitud
@@ -800,8 +955,8 @@ export default function App() {
     <div className={styles.appShell} onPointerDown={manejarPointerDown}>
       {/* Cinta decorativa superior */}
       <div className={styles.pawTrailTop} aria-hidden="true">
-        {rol === "admin" ? (
-          <span>🛡️ PANEL DE ADMINISTRACIÓN • CONECTADO EN VIVO CON FIREBASE 🐾</span>
+        {modoVista === "admin" ? (
+          <span>🛡️ PANEL DE ADMINISTRACIÓN • GESTIÓN DEL REFUGIO ADOGTAME 🐾</span>
         ) : (
           <>
             <span>🐾</span><span>🦴</span><span>🐾</span><span>🧡</span>
@@ -811,24 +966,28 @@ export default function App() {
       </div>
 
       {/* Barra de navegación */}
-      <header className={`${styles.navbar} ${rol === "admin" ? styles.navbarAdmin : ""}`}>
+      <header
+        className={`${styles.navbar} ${modoVista === "admin" ? styles.navbarAdmin : ""}`}
+      >
         <div
           className={styles.brand}
-          onClick={() => (rol === "admin" ? navegarAdmin("resumen") : navegarUsuario("inicio"))}
+          onClick={() =>
+            modoVista === "admin" ? navegarAdmin("resumen") : navegarUsuario("inicio")
+          }
         >
           <span className={styles.brandLogo} aria-hidden="true">
-            {rol === "admin" ? "🛡️" : "🐾"}
+            {modoVista === "admin" ? "🛡️" : "🐾"}
           </span>
           <div>
             <h1>ADOGTAME</h1>
             <small className={styles.brandSub}>
-              {rol === "admin" ? "Modo Administrador" : "Un hogar lleno de cariño"}
+              {modoVista === "admin" ? "Modo Administrador" : "Un hogar lleno de cariño"}
             </small>
           </div>
         </div>
 
         <nav className={styles.navLinks}>
-          {rol === "usuario" ? (
+          {modoVista === "usuario" ? (
             <>
               {(["inicio", "galeria", "formulario", "seguimiento"] as VistaUsuario[]).map(
                 (item) => (
@@ -846,9 +1005,32 @@ export default function App() {
                   </button>
                 )
               )}
-              <button className={styles.roleBtn} onClick={abrirAccesoAdmin}>
-                🛡️ {adminAutenticado ? "Panel Admin" : "Admin"}
-              </button>
+
+              {!usuarioAuth ? (
+                <button
+                  className={styles.roleBtn}
+                  onClick={() => abrirModalAuth("login")}
+                >
+                  👤 Iniciar sesión
+                </button>
+              ) : (
+                <>
+                  {esAdmin && (
+                    <button
+                      className={styles.roleBtnAdmin}
+                      onClick={() => navegarAdmin("resumen")}
+                    >
+                      🛡️ Panel Admin
+                    </button>
+                  )}
+                  <span className={styles.userPill} title={perfilUsuario?.correo}>
+                    👤 {perfilUsuario?.nombre || "Cuenta"}
+                  </span>
+                  <button className={styles.roleBtn} onClick={cerrarSesion}>
+                    Salir
+                  </button>
+                </>
+              )}
             </>
           ) : (
             <>
@@ -876,7 +1058,7 @@ export default function App() {
               >
                 👁️ Ver como Usuario
               </button>
-              <button className={styles.roleBtn} onClick={cerrarSesionAdmin}>
+              <button className={styles.roleBtn} onClick={cerrarSesion}>
                 Salir
               </button>
             </>
@@ -885,7 +1067,6 @@ export default function App() {
       </header>
 
       <main className={styles.container}>
-        {/* Aviso si falta configurar Firebase */}
         {errorFirebase && (
           <div className={styles.adminNoteBox} style={{ marginBottom: "18px" }}>
             <strong>⚠️ Aviso de conexión:</strong>
@@ -896,7 +1077,7 @@ export default function App() {
         {/* ===================================================== */}
         {/*                  VISTAS DE USUARIO                    */}
         {/* ===================================================== */}
-        {rol === "usuario" && (
+        {modoVista === "usuario" && (
           <>
             {/* VISTA 1: INICIO */}
             {vistaUsuario === "inicio" && (
@@ -981,14 +1162,11 @@ export default function App() {
                         </article>
                       ) : (
                         <div className={styles.emptyState}>
-                          Aún no hay perritos registrados en la base de datos. Ingresa al
-                          botón <strong>🛡️ Admin</strong> para cargar los perritos iniciales o
-                          subir los tuyos.
+                          Aún no hay perritos registrados en la base de datos.
                         </div>
                       )}
                     </div>
 
-                    {/* Datos rápidos de entrega y compromiso */}
                     <div className={styles.commitmentStrip}>
                       <div className={styles.commitmentItem}>
                         <span className={styles.commitmentIcon} aria-hidden="true">💉</span>
@@ -1014,7 +1192,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Derecha: Locación con mapa real */}
                   <aside
                     className={`${styles.panelCard} ${styles.locacionCard} ${styles.decoratedCard}`}
                   >
@@ -1062,7 +1239,6 @@ export default function App() {
                   <span /><i>🦴</i><span />
                 </div>
 
-                {/* Guía de 4 pasos */}
                 <div className={styles.stepsSection}>
                   <h2 className={styles.sectionTitleCenter}>
                     🐾 ¿Cómo adoptar en ADOGTAME?
@@ -1091,7 +1267,7 @@ export default function App() {
                       <div className={styles.stepEmoji} aria-hidden="true">📝</div>
                       <h3>Envía solicitud</h3>
                       <p>
-                        Llena el formulario con tus datos y recibe tu folio único para el
+                        Crea tu cuenta, llena el formulario y recibe tu folio único para el
                         proceso de evaluación.
                       </p>
                     </article>
@@ -1100,14 +1276,13 @@ export default function App() {
                       <div className={styles.stepEmoji} aria-hidden="true">🏡</div>
                       <h3>Da seguimiento</h3>
                       <p>
-                        Consulta tu folio en tiempo real conforme el refugio revisa y aprueba
-                        tu solicitud.
+                        Consulta tu avance desde tu cuenta en tiempo real conforme el refugio
+                        revisa tu solicitud.
                       </p>
                     </article>
                   </div>
                 </div>
 
-                {/* Bloque de requisitos básicos */}
                 <div
                   className={`${styles.panelCard} ${styles.decoratedCard} ${styles.requirementsCard}`}
                 >
@@ -1316,19 +1491,19 @@ export default function App() {
                       <button
                         className={`${styles.btn} ${styles.btnAccent} ${styles.btnPaw} ${styles.fullWidth}`}
                         disabled={!perritoSeleccionado}
-                        onClick={() => setModalVisitaAbierto(true)}
+                        onClick={abrirVisita}
                       >
                         Agendar visita
                       </button>
                       <button
                         className={`${styles.btn} ${styles.btnOutline} ${styles.btnPaw} ${styles.fullWidth}`}
-                        onClick={() => setModalEsperaAbierto(true)}
+                        onClick={abrirEspera}
                       >
                         Fila de espera
                       </button>
                     </div>
 
-                    {/* Mascota animada interactiva */}
+                    {/* Mascota animada */}
                     <div
                       className={`${styles.dogMascotBox} ${
                         mascotaEmocionada ? styles.excited : ""
@@ -1474,6 +1649,32 @@ export default function App() {
                   <div className={styles.cornerDeco} aria-hidden="true">🐾</div>
                   <h2>Solicitud de Adopción</h2>
 
+                  {!usuarioAuth && (
+                    <div className={styles.adminNoteBox} style={{ marginTop: "14px" }}>
+                      <strong>👤 Necesitas una cuenta para enviar tu solicitud</strong>
+                      <p style={{ margin: "6px 0 10px" }}>
+                        Crea tu cuenta gratis o inicia sesión para guardar tu trámite y darle
+                        seguimiento desde cualquier dispositivo.
+                      </p>
+                      <div className={styles.adminItemActions}>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
+                          onClick={() => abrirModalAuth("registro")}
+                        >
+                          Crear cuenta
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnOutline} ${styles.btnSm}`}
+                          onClick={() => abrirModalAuth("login")}
+                        >
+                          Ya tengo cuenta
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {perritoSeleccionado ? (
                     <>
                       <div className={styles.selectedDogBanner}>
@@ -1611,157 +1812,193 @@ export default function App() {
                 <div
                   className={`${styles.panelCard} ${styles.trackingCard} ${styles.decoratedCard}`}
                 >
-                  <form onSubmit={buscarPorFolio} className={styles.trackingSearchBox}>
-                    <input
-                      type="text"
-                      placeholder="Buscar por folio (ej. ADG-12345)"
-                      value={busquedaFolio}
-                      onChange={(e) => setBusquedaFolio(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className={`${styles.btn} ${styles.btnAccent} ${styles.btnSm}`}
-                    >
-                      Consultar
-                    </button>
-                  </form>
-
-                  {solicitudes.length > 0 && (
-                    <div className={styles.trackingListChips}>
-                      <small>Trámites recientes:</small>
-                      {solicitudes.slice(0, 6).map((s) => (
+                  {!usuarioAuth ? (
+                    <div className={styles.emptyState}>
+                      <h3>🔒 Inicia sesión para ver tus trámites</h3>
+                      <p className={styles.subtitleText} style={{ margin: "8px 0 16px" }}>
+                        Tus solicitudes de adopción y visitas agendadas están vinculadas a tu
+                        cuenta personal.
+                      </p>
+                      <div
+                        className={styles.adminItemActions}
+                        style={{ justifyContent: "center" }}
+                      >
                         <button
-                          key={s.folio}
-                          type="button"
-                          className={`${styles.chipBtn} ${
-                            solicitudEnSeguimiento?.folio === s.folio ? styles.chipActive : ""
-                          }`}
-                          onClick={() => setFolioActivo(s.folio)}
+                          className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
+                          onClick={() => abrirModalAuth("login")}
                         >
-                          {s.folio} ({s.perritoNombre})
+                          Iniciar sesión
                         </button>
-                      ))}
+                        <button
+                          className={`${styles.btn} ${styles.btnAccent}`}
+                          onClick={() => abrirModalAuth("registro")}
+                        >
+                          Crear cuenta
+                        </button>
+                      </div>
                     </div>
-                  )}
-
-                  {solicitudEnSeguimiento ? (
+                  ) : (
                     <>
-                      <div className={styles.trackingHeader}>
-                        <div>
-                          <span
-                            className={`${styles.statusPill} ${
-                              solicitudEnSeguimiento.estado === "Aprobada"
-                                ? styles.statusPillApproved
-                                : solicitudEnSeguimiento.estado === "Rechazada"
-                                ? styles.statusPillRejected
-                                : ""
-                            }`}
-                          >
-                            Folio {solicitudEnSeguimiento.folio} •{" "}
-                            {solicitudEnSeguimiento.estado}
-                          </span>
-                          <h2>Seguimiento de Adopción</h2>
-                          <p>
-                            Solicitante: <strong>{solicitudEnSeguimiento.solicitante}</strong> •
-                            Perrito: <strong>{solicitudEnSeguimiento.perritoNombre}</strong>
-                          </p>
-                        </div>
-                        <div className={styles.trackingPaw}>🐾</div>
-                      </div>
-
-                      <div className={styles.timeline}>
-                        <div className={`${styles.step} ${styles.completed}`}>
-                          <div className={styles.stepCircle}>✓</div>
-                          <span>Solicitud Recibida</span>
-                        </div>
-
-                        <div
-                          className={`${styles.stepLine} ${
-                            solicitudEnSeguimiento.estado !== "Recibida" ? styles.active : ""
-                          }`}
+                      <form onSubmit={buscarPorFolio} className={styles.trackingSearchBox}>
+                        <input
+                          type="text"
+                          placeholder="Buscar en mis folios (ej. ADG-12345)"
+                          value={busquedaFolio}
+                          onChange={(e) => setBusquedaFolio(e.target.value)}
                         />
+                        <button
+                          type="submit"
+                          className={`${styles.btn} ${styles.btnAccent} ${styles.btnSm}`}
+                        >
+                          Consultar
+                        </button>
+                      </form>
 
-                        <div
-                          className={`${styles.step} ${
-                            solicitudEnSeguimiento.estado === "En Revisión"
-                              ? styles.current
-                              : solicitudEnSeguimiento.estado === "Aprobada" ||
+                      {solicitudes.length > 0 && (
+                        <div className={styles.trackingListChips}>
+                          <small>Mis trámites:</small>
+                          {solicitudes.slice(0, 6).map((s) => (
+                            <button
+                              key={s.folio}
+                              type="button"
+                              className={`${styles.chipBtn} ${
+                                solicitudEnSeguimiento?.folio === s.folio
+                                  ? styles.chipActive
+                                  : ""
+                              }`}
+                              onClick={() => setFolioActivo(s.folio)}
+                            >
+                              {s.folio} ({s.perritoNombre})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {solicitudEnSeguimiento ? (
+                        <>
+                          <div className={styles.trackingHeader}>
+                            <div>
+                              <span
+                                className={`${styles.statusPill} ${
+                                  solicitudEnSeguimiento.estado === "Aprobada"
+                                    ? styles.statusPillApproved
+                                    : solicitudEnSeguimiento.estado === "Rechazada"
+                                    ? styles.statusPillRejected
+                                    : ""
+                                }`}
+                              >
+                                Folio {solicitudEnSeguimiento.folio} •{" "}
+                                {solicitudEnSeguimiento.estado}
+                              </span>
+                              <h2>Seguimiento de Adopción</h2>
+                              <p>
+                                Solicitante:{" "}
+                                <strong>{solicitudEnSeguimiento.solicitante}</strong> •
+                                Perrito:{" "}
+                                <strong>{solicitudEnSeguimiento.perritoNombre}</strong>
+                              </p>
+                            </div>
+                            <div className={styles.trackingPaw}>🐾</div>
+                          </div>
+
+                          <div className={styles.timeline}>
+                            <div className={`${styles.step} ${styles.completed}`}>
+                              <div className={styles.stepCircle}>✓</div>
+                              <span>Solicitud Recibida</span>
+                            </div>
+
+                            <div
+                              className={`${styles.stepLine} ${
+                                solicitudEnSeguimiento.estado !== "Recibida"
+                                  ? styles.active
+                                  : ""
+                              }`}
+                            />
+
+                            <div
+                              className={`${styles.step} ${
+                                solicitudEnSeguimiento.estado === "En Revisión"
+                                  ? styles.current
+                                  : solicitudEnSeguimiento.estado === "Aprobada" ||
+                                    solicitudEnSeguimiento.estado === "Rechazada"
+                                  ? styles.completed
+                                  : ""
+                              }`}
+                            >
+                              <div className={styles.stepCircle}>
+                                {solicitudEnSeguimiento.estado === "Aprobada" ||
                                 solicitudEnSeguimiento.estado === "Rechazada"
-                              ? styles.completed
-                              : ""
-                          }`}
-                        >
-                          <div className={styles.stepCircle}>
-                            {solicitudEnSeguimiento.estado === "Aprobada" ||
-                            solicitudEnSeguimiento.estado === "Rechazada"
-                              ? "✓"
-                              : "2"}
+                                  ? "✓"
+                                  : "2"}
+                              </div>
+                              <span>En Revisión</span>
+                            </div>
+
+                            <div
+                              className={`${styles.stepLine} ${
+                                solicitudEnSeguimiento.estado === "Aprobada" ||
+                                solicitudEnSeguimiento.estado === "Rechazada"
+                                  ? styles.active
+                                  : ""
+                              }`}
+                            />
+
+                            <div
+                              className={`${styles.step} ${
+                                solicitudEnSeguimiento.estado === "Aprobada"
+                                  ? styles.completed
+                                  : solicitudEnSeguimiento.estado === "Rechazada"
+                                  ? styles.rejectedStep
+                                  : ""
+                              }`}
+                            >
+                              <div className={styles.stepCircle}>
+                                {solicitudEnSeguimiento.estado === "Aprobada"
+                                  ? "✓"
+                                  : solicitudEnSeguimiento.estado === "Rechazada"
+                                  ? "✕"
+                                  : "3"}
+                              </div>
+                              <span>
+                                {solicitudEnSeguimiento.estado === "Rechazada"
+                                  ? "No aprobada"
+                                  : "Confirmación"}
+                              </span>
+                            </div>
                           </div>
-                          <span>En Revisión</span>
+
+                          {solicitudEnSeguimiento.notaAdmin && (
+                            <div className={styles.adminNoteBox}>
+                              <strong>💬 Mensaje del Refugio:</strong>
+                              <p>{solicitudEnSeguimiento.notaAdmin}</p>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className={styles.emptyState}>
+                          Aún no tienes solicitudes enviadas con esta cuenta. Ve a la galería y
+                          elige a tu perrito.
                         </div>
+                      )}
 
-                        <div
-                          className={`${styles.stepLine} ${
-                            solicitudEnSeguimiento.estado === "Aprobada" ||
-                            solicitudEnSeguimiento.estado === "Rechazada"
-                              ? styles.active
-                              : ""
-                          }`}
-                        />
-
-                        <div
-                          className={`${styles.step} ${
-                            solicitudEnSeguimiento.estado === "Aprobada"
-                              ? styles.completed
-                              : solicitudEnSeguimiento.estado === "Rechazada"
-                              ? styles.rejectedStep
-                              : ""
-                          }`}
-                        >
-                          <div className={styles.stepCircle}>
-                            {solicitudEnSeguimiento.estado === "Aprobada"
-                              ? "✓"
-                              : solicitudEnSeguimiento.estado === "Rechazada"
-                              ? "✕"
-                              : "3"}
-                          </div>
-                          <span>
-                            {solicitudEnSeguimiento.estado === "Rechazada"
-                              ? "No aprobada"
-                              : "Confirmación"}
-                          </span>
-                        </div>
-                      </div>
-
-                      {solicitudEnSeguimiento.notaAdmin && (
-                        <div className={styles.adminNoteBox}>
-                          <strong>💬 Mensaje del Refugio:</strong>
-                          <p>{solicitudEnSeguimiento.notaAdmin}</p>
+                      {visitas.length > 0 && (
+                        <div className={styles.visitSummaryBox}>
+                          <h3>📅 Mis visitas agendadas</h3>
+                          {visitas.slice(0, 5).map((v) => (
+                            <div key={v.id} className={styles.visitCardItem}>
+                              <div>
+                                <strong>{v.perritoNombre}</strong> — {v.fecha} a las {v.hora}{" "}
+                                hrs
+                              </div>
+                              <span className={styles.tag}>{v.estado}</span>
+                            </div>
+                          ))}
                         </div>
                       )}
                     </>
-                  ) : (
-                    <div className={styles.emptyState}>
-                      Aún no hay solicitudes enviadas. Ve a la galería y elige a tu perrito.
-                    </div>
                   )}
 
-                  {visitas.length > 0 && (
-                    <div className={styles.visitSummaryBox}>
-                      <h3>📅 Visitas agendadas</h3>
-                      {visitas.slice(0, 3).map((v) => (
-                        <div key={v.id} className={styles.visitCardItem}>
-                          <div>
-                            <strong>{v.perritoNombre}</strong> — {v.visitante} ({v.fecha} a las{" "}
-                            {v.hora} hrs)
-                          </div>
-                          <span className={styles.tag}>{v.estado}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className={styles.contactBox}>
+                  <div className={styles.contactBox} style={{ marginTop: "16px" }}>
                     <h3>🦴 Datos de contacto</h3>
                     <p>
                       Si tienes dudas sobre el avance de tu trámite, comunícate directamente
@@ -1780,7 +2017,7 @@ export default function App() {
         {/* ===================================================== */}
         {/*                VISTAS DE ADMINISTRADOR                */}
         {/* ===================================================== */}
-        {rol === "admin" && (
+        {modoVista === "admin" && esAdmin && (
           <section className={styles.viewFade}>
             {/* SUBVISTA ADMIN 1: RESUMEN */}
             {vistaAdmin === "resumen" && (
@@ -1789,7 +2026,7 @@ export default function App() {
                   <div>
                     <h2>🛡️ Panel de Control del Refugio</h2>
                     <p className={styles.subtitleText}>
-                      Todos los cambios se sincronizan en vivo con todos los celulares conectados.
+                      Sesión de administrador: <strong>{perfilUsuario?.correo}</strong>
                     </p>
                   </div>
                   <div className={styles.adminItemActions}>
@@ -1934,8 +2171,7 @@ export default function App() {
                 <div className={styles.adminList}>
                   {perritos.length === 0 ? (
                     <div className={styles.emptyState}>
-                      Tu catálogo en Firebase está vacío. Sube tu primer perrito o usa el botón
-                      "Cargar 4 perritos iniciales".
+                      Tu catálogo en Firebase está vacío.
                     </div>
                   ) : (
                     perritos.map((p) => (
@@ -2012,7 +2248,7 @@ export default function App() {
                     <h2>📝 Gestión de Solicitudes de Adopción</h2>
                     <p className={styles.subtitleText}>
                       Al cambiar una solicitud a "En Revisión" o "Aprobada", el estado del
-                      perrito se actualiza automáticamente en la nube.
+                      perrito se actualiza automáticamente.
                     </p>
                   </div>
                   <div className={styles.filterGroup}>
@@ -2215,84 +2451,118 @@ export default function App() {
         <p>🐾 <strong>ADOGTAME</strong> • Adopta con amor, cambia una vida 🦴</p>
       </footer>
 
-      {/* ================= MODAL LOGIN ADMINISTRADOR ================= */}
-      {modalLoginAbierto && (
+      {/* ================= MODAL INICIAR SESIÓN / CREAR CUENTA ================= */}
+      {modalAuthAbierto && (
         <div
           className={styles.modalBackdrop}
           role="dialog"
           aria-modal="true"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setModalLoginAbierto(false);
+            if (e.target === e.currentTarget) setModalAuthAbierto(false);
           }}
         >
           <div className={styles.modalCard}>
             <div className={styles.modalHeader}>
-              <h3>🛡️ Acceso de Administrador</h3>
+              <h3>
+                {modoAuth === "login" ? "👤 Iniciar sesión" : "🐾 Crear cuenta en ADOGTAME"}
+              </h3>
               <button
                 type="button"
                 className={styles.closeModalBtn}
-                onClick={() => setModalLoginAbierto(false)}
+                onClick={() => setModalAuthAbierto(false)}
                 aria-label="Cerrar"
               >
                 ✕
               </button>
             </div>
 
-            <div className={styles.demoHint}>
-              <strong>Credenciales de prueba:</strong>
-              <span>Correo: {ADMIN_CRED.correo}</span>
-              <span>Contraseña: {ADMIN_CRED.password}</span>
+            <div className={styles.authTabs}>
               <button
                 type="button"
-                className={styles.chipBtn}
+                className={`${styles.authTabBtn} ${
+                  modoAuth === "login" ? styles.authTabActive : ""
+                }`}
                 onClick={() => {
-                  setLoginCorreo(ADMIN_CRED.correo);
-                  setLoginPassword(ADMIN_CRED.password);
+                  setModoAuth("login");
+                  setAuthError("");
                 }}
               >
-                Autocompletar datos
+                Iniciar sesión
+              </button>
+              <button
+                type="button"
+                className={`${styles.authTabBtn} ${
+                  modoAuth === "registro" ? styles.authTabActive : ""
+                }`}
+                onClick={() => {
+                  setModoAuth("registro");
+                  setAuthError("");
+                }}
+              >
+                Crear cuenta
               </button>
             </div>
 
-            <form onSubmit={iniciarSesionAdmin} className={styles.modalForm}>
+            <form onSubmit={manejarSubmitAuth} className={styles.modalForm}>
+              {modoAuth === "registro" && (
+                <div className={styles.field}>
+                  <label htmlFor="auth-nombre">Nombre completo *</label>
+                  <input
+                    id="auth-nombre"
+                    type="text"
+                    required
+                    placeholder="Ej. Ana García"
+                    value={authNombre}
+                    onChange={(e) => setAuthNombre(e.target.value)}
+                  />
+                </div>
+              )}
+
               <div className={styles.field}>
-                <label htmlFor="admin-email">Correo institucional</label>
+                <label htmlFor="auth-email">Correo electrónico *</label>
                 <input
-                  id="admin-email"
+                  id="auth-email"
                   type="email"
                   required
-                  placeholder="admin@adogtame.org"
-                  value={loginCorreo}
-                  onChange={(e) => setLoginCorreo(e.target.value)}
-                />
-              </div>
-              <div className={styles.field}>
-                <label htmlFor="admin-pass">Contraseña</label>
-                <input
-                  id="admin-pass"
-                  type="password"
-                  required
-                  placeholder="••••••••"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="tu-correo@ejemplo.com"
+                  value={authCorreo}
+                  onChange={(e) => setAuthCorreo(e.target.value)}
                 />
               </div>
 
-              {loginError && <p className={styles.errorText}>{loginError}</p>}
+              <div className={styles.field}>
+                <label htmlFor="auth-pass">Contraseña *</label>
+                <input
+                  id="auth-pass"
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Mínimo 6 caracteres"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                />
+              </div>
+
+              {authError && <p className={styles.errorText}>{authError}</p>}
 
               <div className={styles.modalActions}>
                 <button
                   type="button"
                   className={`${styles.btn} ${styles.btnOutline}`}
-                  onClick={() => setModalLoginAbierto(false)}
+                  onClick={() => setModalAuthAbierto(false)}
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
+                  disabled={authCargando}
                   className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
                 >
-                  Ingresar al Panel
+                  {authCargando
+                    ? "Procesando..."
+                    : modoAuth === "login"
+                    ? "Entrar"
+                    : "Registrarme"}
                 </button>
               </div>
             </form>

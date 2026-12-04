@@ -1575,3 +1575,44 @@
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+/* Pestañas de Iniciar sesión / Crear cuenta */
+.authTabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  background-color: var(--crema-suave);
+  padding: 5px;
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+
+.authTabBtn {
+  background: transparent;
+  border: none;
+  padding: 9px;
+  border-radius: 9px;
+  font-weight: 700;
+  color: var(--cafe-chocolate);
+  transition: background-color 0.2s;
+}
+
+.authTabActive {
+  background-color: var(--amarillo-miel);
+  box-shadow: 0 2px 6px rgba(107, 66, 38, 0.12);
+}
+
+/* Etiqueta con el nombre del usuario en la barra superior */
+.userPill {
+  background-color: var(--crema-suave);
+  border: 1.5px solid var(--borde-suave);
+  color: var(--cafe-chocolate);
+  padding: 6px 12px;
+  border-radius: 20px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
