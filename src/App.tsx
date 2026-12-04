@@ -5,6 +5,15 @@ import {
   type FormEvent,
   type ChangeEvent,
 } from "react";
+import {
+  collection,
+  doc,
+  onSnapshot,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+} from "firebase/firestore";
+import { db } from "./firebase";
 import styles from "./styles.module.css";
 
 type Rol = "usuario" | "admin";
@@ -39,6 +48,7 @@ interface BorradorFormulario {
 interface SolicitudAdopcion {
   folio: string;
   fechaCreacion: string;
+  creadoEn: number;
   perritoId: number;
   perritoNombre: string;
   perritoFoto: string;
@@ -90,11 +100,11 @@ const crearImagenRespaldo = (nombre: string): string =>
       <circle cx="200" cy="120" r="45" fill="#FFC857"/>
       <text x="200" y="132" font-size="40" text-anchor="middle">🐾</text>
       <text x="200" y="195" font-family="sans-serif" font-size="22" font-weight="bold" fill="#6B4226" text-anchor="middle">${nombre}</text>
-      <text x="200" y="222" font-family="sans-serif" font-size="13" fill="#F28C38" text-anchor="middle">Coloca tu foto en public/img/</text>
+      <text x="200" y="222" font-family="sans-serif" font-size="13" fill="#F28C38" text-anchor="middle">Sin fotografía</text>
     </svg>
   `)}`;
 
-const PERRITOS_INICIALES: Perrito[] = [
+const PERRITOS_SEMILLA: Perrito[] = [
   {
     id: 1,
     nombre: "Canela",
@@ -115,7 +125,7 @@ const PERRITOS_INICIALES: Perrito[] = [
     genero: "Macho",
     descripcion: "Tranquilo, obediente y excelente compañero para casas con patio.",
     foto: "/img/perro2.jpg",
-    estado: "En proceso",
+    estado: "Disponible",
     vacunado: true,
     esterilizado: true,
   },
@@ -145,48 +155,6 @@ const PERRITOS_INICIALES: Perrito[] = [
   },
 ];
 
-const SOLICITUDES_INICIALES: SolicitudAdopcion[] = [
-  {
-    folio: "ADG-1001",
-    fechaCreacion: "2026-12-02",
-    perritoId: 2,
-    perritoNombre: "Bruno",
-    perritoFoto: "/img/perro2.jpg",
-    solicitante: "Mariana López",
-    correo: "mariana.lopez@ejemplo.com",
-    telefono: "777 555 8899",
-    colonia: "Col. Centro, Cuautla",
-    estiloVida: "Casa amplia con patio cercado, trabajamos desde casa y paseamos diario.",
-    estado: "En Revisión",
-    notaAdmin: "Documentación verificada. Pendiente confirmar visita presencial.",
-  },
-];
-
-const VISITAS_INICIALES: VisitaAgendada[] = [
-  {
-    id: 101,
-    visitante: "Carlos Mendoza",
-    telefono: "777 555 3412",
-    perritoId: 1,
-    perritoNombre: "Canela",
-    fecha: "2026-12-05",
-    hora: "12:00",
-    estado: "Pendiente",
-  },
-];
-
-const ESPERA_INICIAL: RegistroEspera[] = [
-  {
-    id: 201,
-    nombre: "Sofía Ramírez",
-    telefono: "777 555 9021",
-    perritoInteres: "Bruno",
-    tamanoPreferido: "Grande",
-    fechaRegistro: "2026-12-03",
-    contactado: false,
-  },
-];
-
 const FRASES_PERRITO = [
   "¡Guau! ¡Adógtame! 🐾",
   "¡Me encanta jugar! 🎾",
@@ -201,15 +169,6 @@ const HORARIOS_SUGERIDOS = [
   { label: "05:00 PM", value: "17:00" },
 ];
 
-function leerStorage<T>(clave: string, valorInicial: T): T {
-  try {
-    const raw = localStorage.getItem(clave);
-    return raw ? (JSON.parse(raw) as T) : valorInicial;
-  } catch {
-    return valorInicial;
-  }
-}
-
 export default function App() {
   // --- ESTADO DE ROLES Y NAVEGACIÓN ---
   const [rol, setRol] = useState<Rol>("usuario");
@@ -217,36 +176,72 @@ export default function App() {
   const [vistaUsuario, setVistaUsuario] = useState<VistaUsuario>("inicio");
   const [vistaAdmin, setVistaAdmin] = useState<VistaAdmin>("resumen");
 
-  // --- DATOS COMPARTIDOS ENTRE USUARIO Y ADMIN (PERSISTENTES) ---
-  const [perritos, setPerritos] = useState<Perrito[]>(() =>
-    leerStorage("adogtame_v2_perritos", PERRITOS_INICIALES)
-  );
-  const [solicitudes, setSolicitudes] = useState<SolicitudAdopcion[]>(() =>
-    leerStorage("adogtame_v2_solicitudes", SOLICITUDES_INICIALES)
-  );
-  const [visitas, setVisitas] = useState<VisitaAgendada[]>(() =>
-    leerStorage("adogtame_v2_visitas", VISITAS_INICIALES)
-  );
-  const [filaEspera, setFilaEspera] = useState<RegistroEspera[]>(() =>
-    leerStorage("adogtame_v2_espera", ESPERA_INICIAL)
-  );
+  // --- DATOS SINCRONIZADOS EN TIEMPO REAL CON FIREBASE ---
+  const [perritos, setPerritos] = useState<Perrito[]>([]);
+  const [solicitudes, setSolicitudes] = useState<SolicitudAdopcion[]>([]);
+  const [visitas, setVisitas] = useState<VisitaAgendada[]>([]);
+  const [filaEspera, setFilaEspera] = useState<RegistroEspera[]>([]);
+  const [cargandoNube, setCargandoNube] = useState(true);
+  const [errorFirebase, setErrorFirebase] = useState("");
 
-  // Sincronización automática con localStorage
+  // Escucha en tiempo real de las 4 colecciones de Firestore
   useEffect(() => {
-    localStorage.setItem("adogtame_v2_perritos", JSON.stringify(perritos));
-  }, [perritos]);
+    const unsubPerritos = onSnapshot(
+      collection(db, "perritos"),
+      (snapshot) => {
+        const lista = snapshot.docs
+          .map((d) => d.data() as Perrito)
+          .sort((a, b) => b.id - a.id);
+        setPerritos(lista);
+        setCargandoNube(false);
+        setErrorFirebase("");
+      },
+      (error) => {
+        console.error("Error Firestore (perritos):", error);
+        setCargandoNube(false);
+        setErrorFirebase(
+          "No se pudo conectar con Firebase. Revisa tus credenciales en src/firebase.ts y las reglas de Firestore."
+        );
+      }
+    );
 
-  useEffect(() => {
-    localStorage.setItem("adogtame_v2_solicitudes", JSON.stringify(solicitudes));
-  }, [solicitudes]);
+    const unsubSolicitudes = onSnapshot(
+      collection(db, "solicitudes"),
+      (snapshot) => {
+        const lista = snapshot.docs
+          .map((d) => d.data() as SolicitudAdopcion)
+          .sort((a, b) => (b.creadoEn || 0) - (a.creadoEn || 0));
+        setSolicitudes(lista);
+      }
+    );
 
-  useEffect(() => {
-    localStorage.setItem("adogtame_v2_visitas", JSON.stringify(visitas));
-  }, [visitas]);
+    const unsubVisitas = onSnapshot(
+      collection(db, "visitas"),
+      (snapshot) => {
+        const lista = snapshot.docs
+          .map((d) => d.data() as VisitaAgendada)
+          .sort((a, b) => b.id - a.id);
+        setVisitas(lista);
+      }
+    );
 
-  useEffect(() => {
-    localStorage.setItem("adogtame_v2_espera", JSON.stringify(filaEspera));
-  }, [filaEspera]);
+    const unsubEspera = onSnapshot(
+      collection(db, "filaEspera"),
+      (snapshot) => {
+        const lista = snapshot.docs
+          .map((d) => d.data() as RegistroEspera)
+          .sort((a, b) => b.id - a.id);
+        setFilaEspera(lista);
+      }
+    );
+
+    return () => {
+      unsubPerritos();
+      unsubSolicitudes();
+      unsubVisitas();
+      unsubEspera();
+    };
+  }, []);
 
   // --- ESTADOS VISTA USUARIO ---
   const [indiceCarrusel, setIndiceCarrusel] = useState(0);
@@ -256,19 +251,19 @@ export default function App() {
   const [filtroGenero, setFiltroGenero] = useState("todos");
   const [filtroEstado, setFiltroEstado] = useState("todos");
 
-  const [formAdopcion, setFormAdopcion] = useState<BorradorFormulario>(() =>
-    leerStorage("adogtame_borrador", {
-      nombre: "",
-      correo: "",
-      telefono: "",
-      colonia: "",
-      estiloVida: "",
-    })
-  );
+  // El borrador del formulario sigue siendo local a cada dispositivo
+  const [formAdopcion, setFormAdopcion] = useState<BorradorFormulario>(() => {
+    try {
+      const guardado = localStorage.getItem("adogtame_borrador");
+      return guardado
+        ? JSON.parse(guardado)
+        : { nombre: "", correo: "", telefono: "", colonia: "", estiloVida: "" };
+    } catch {
+      return { nombre: "", correo: "", telefono: "", colonia: "", estiloVida: "" };
+    }
+  });
 
-  const [folioActivo, setFolioActivo] = useState<string>(
-    () => solicitudes[0]?.folio || ""
-  );
+  const [folioActivo, setFolioActivo] = useState<string>("");
   const [busquedaFolio, setBusquedaFolio] = useState("");
 
   // --- ESTADOS DE MODALES ---
@@ -302,7 +297,6 @@ export default function App() {
   const [adminPerroDesc, setAdminPerroDesc] = useState("");
   const [adminPerroFoto, setAdminPerroFoto] = useState("");
 
-  // Filtro de solicitudes en Admin + borradores de notas
   const [filtroAdminSolicitud, setFiltroAdminSolicitud] = useState<string>("todas");
   const [notasTemporales, setNotasTemporales] = useState<Record<string, string>>({});
 
@@ -316,11 +310,13 @@ export default function App() {
   const perritosActivosCarrusel = perritos.filter((p) => p.estado !== "Adoptado");
   const listaCarrusel =
     perritosActivosCarrusel.length > 0 ? perritosActivosCarrusel : perritos;
-  const perroCarrusel =
-    listaCarrusel[indiceCarrusel % Math.max(1, listaCarrusel.length)] || PERRITOS_INICIALES[0];
+  const perroCarrusel: Perrito | null =
+    listaCarrusel.length > 0
+      ? listaCarrusel[indiceCarrusel % listaCarrusel.length]
+      : null;
 
-  const perritoSeleccionado =
-    perritos.find((p) => p.id === perritoSeleccionadoId) || perritos[0] || PERRITOS_INICIALES[0];
+  const perritoSeleccionado: Perrito | null =
+    perritos.find((p) => p.id === perritoSeleccionadoId) || perritos[0] || null;
 
   const perritosFiltrados = perritos.filter(
     (p) =>
@@ -337,9 +333,7 @@ export default function App() {
     (s) => filtroAdminSolicitud === "todas" || s.estado === filtroAdminSolicitud
   );
 
-  // KPIs para Panel Administrador
   const kpis = {
-    totalPerritos: perritos.length,
     disponibles: perritos.filter((p) => p.estado === "Disponible").length,
     enProceso: perritos.filter((p) => p.estado === "En proceso").length,
     adoptados: perritos.filter((p) => p.estado === "Adoptado").length,
@@ -367,7 +361,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMsg) return;
-    const timer = setTimeout(() => setToastMsg(""), 3200);
+    const timer = setTimeout(() => setToastMsg(""), 3400);
     return () => clearTimeout(timer);
   }, [toastMsg]);
 
@@ -409,7 +403,7 @@ export default function App() {
       navegarAdmin("resumen");
       mostrarToast("Bienvenido al Panel de Administrador 🛡️");
     } else {
-      setLoginError("Credenciales incorrectas. Revisa el correo y la contraseña de prueba.");
+      setLoginError("Credenciales incorrectas. Revisa el correo y la contraseña.");
     }
   };
 
@@ -419,7 +413,7 @@ export default function App() {
     mostrarToast("Sesión de administrador cerrada.");
   };
 
-  // --- CURSOR ANIMADO AL HACER CLIC ---
+  // --- ANIMACIÓN DE PATA NEGRA AL HACER CLIC ---
   const manejarPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
     const selectorClickeable = [
@@ -443,7 +437,7 @@ export default function App() {
     }, 580);
   };
 
-  // --- ACCIONES DE USUARIO ---
+  // --- ACCIONES DE USUARIO (ESCRITURA EN FIRESTORE) ---
   const seleccionarPerrito = (perro: Perrito) => {
     setPerritoSeleccionadoId(perro.id);
     mostrarToast(`Seleccionaste a ${perro.nombre} (${perro.estado})`);
@@ -472,19 +466,22 @@ export default function App() {
     mostrarToast("Borrador guardado en este dispositivo 🐾");
   };
 
-  const enviarAdopcion = (e: FormEvent) => {
+  const enviarAdopcion = async (e: FormEvent) => {
     e.preventDefault();
+    if (!perritoSeleccionado) {
+      mostrarToast("Primero selecciona un perrito en la galería.");
+      return;
+    }
     if (perritoSeleccionado.estado === "Adoptado") {
       mostrarToast("Este perrito ya fue adoptado. Selecciona otro en la galería.");
       return;
     }
 
-    const numeroFolio = 1001 + solicitudes.length;
-    const nuevoFolio = `ADG-${numeroFolio}`;
-
+    const nuevoFolio = `ADG-${String(Date.now()).slice(-5)}`;
     const nuevaSolicitud: SolicitudAdopcion = {
       folio: nuevoFolio,
       fechaCreacion: hoyISO,
+      creadoEn: Date.now(),
       perritoId: perritoSeleccionado.id,
       perritoNombre: perritoSeleccionado.nombre,
       perritoFoto: perritoSeleccionado.foto,
@@ -497,14 +494,21 @@ export default function App() {
       notaAdmin: "Tu solicitud fue recibida correctamente. El refugio la revisará pronto.",
     };
 
-    setSolicitudes((prev) => [nuevaSolicitud, ...prev]);
-    setFolioActivo(nuevoFolio);
-    mostrarToast(`¡Solicitud enviada! Tu folio es ${nuevoFolio} 🐾`);
-    navegarUsuario("seguimiento");
+    try {
+      await setDoc(doc(db, "solicitudes", nuevoFolio), nuevaSolicitud);
+      setFolioActivo(nuevoFolio);
+      mostrarToast(`¡Solicitud enviada a la nube! Folio: ${nuevoFolio} 🐾`);
+      navegarUsuario("seguimiento");
+    } catch (err) {
+      console.error(err);
+      mostrarToast("Error al enviar la solicitud. Verifica tu conexión.");
+    }
   };
 
-  const confirmarVisita = (e: FormEvent) => {
+  const confirmarVisita = async (e: FormEvent) => {
     e.preventDefault();
+    if (!perritoSeleccionado) return;
+
     const nuevaVisita: VisitaAgendada = {
       id: Date.now(),
       visitante: visitaNombre.trim(),
@@ -516,32 +520,42 @@ export default function App() {
       estado: "Pendiente",
     };
 
-    setVisitas((prev) => [nuevaVisita, ...prev]);
-    setVisitaNombre("");
-    setVisitaTelefono("");
-    setModalVisitaAbierto(false);
-    mostrarToast(
-      `Visita solicitada para conocer a ${perritoSeleccionado.nombre} el ${visitaFecha} 📅`
-    );
+    try {
+      await setDoc(doc(db, "visitas", String(nuevaVisita.id)), nuevaVisita);
+      setVisitaNombre("");
+      setVisitaTelefono("");
+      setModalVisitaAbierto(false);
+      mostrarToast(
+        `Visita agendada para conocer a ${perritoSeleccionado.nombre} el ${visitaFecha} 📅`
+      );
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo guardar la visita.");
+    }
   };
 
-  const registrarFilaEspera = (e: FormEvent) => {
+  const registrarFilaEspera = async (e: FormEvent) => {
     e.preventDefault();
     const nuevoRegistro: RegistroEspera = {
       id: Date.now(),
       nombre: esperaNombre.trim(),
       telefono: esperaTelefono.trim(),
-      perritoInteres: perritoSeleccionado.nombre,
+      perritoInteres: perritoSeleccionado ? perritoSeleccionado.nombre : "General",
       tamanoPreferido: esperaTamano,
       fechaRegistro: hoyISO,
       contactado: false,
     };
 
-    setFilaEspera((prev) => [nuevoRegistro, ...prev]);
-    setEsperaNombre("");
-    setEsperaTelefono("");
-    setModalEsperaAbierto(false);
-    mostrarToast("Te registramos en la fila de espera del refugio 💛");
+    try {
+      await setDoc(doc(db, "filaEspera", String(nuevoRegistro.id)), nuevoRegistro);
+      setEsperaNombre("");
+      setEsperaTelefono("");
+      setModalEsperaAbierto(false);
+      mostrarToast("Te registramos en la fila de espera del refugio 💛");
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo guardar tu registro.");
+    }
   };
 
   const buscarPorFolio = (e: FormEvent) => {
@@ -556,7 +570,21 @@ export default function App() {
     }
   };
 
-  // --- ACCIONES DE ADMINISTRADOR (CRUD PERRITOS + REGLAS DE NEGOCIO) ---
+  // --- ACCIONES DE ADMINISTRADOR (CRUD EN FIRESTORE) ---
+  const cargarPerritosIniciales = async () => {
+    try {
+      await Promise.all(
+        PERRITOS_SEMILLA.map((perro) =>
+          setDoc(doc(db, "perritos", String(perro.id)), perro)
+        )
+      );
+      mostrarToast("Se cargaron los 4 perritos iniciales en Firebase 🐾");
+    } catch (err) {
+      console.error(err);
+      mostrarToast("Error al cargar los perritos iniciales.");
+    }
+  };
+
   const abrirModalCrearPerro = () => {
     setPerroEditandoId(null);
     setAdminPerroNombre("");
@@ -585,6 +613,7 @@ export default function App() {
     setModalPerroAdminAbierto(true);
   };
 
+  // Compresión optimizada (600px / 0.75) para quedar muy por debajo del límite de 1 MB de Firestore
   const manejarArchivoImagenAdmin = (e: ChangeEvent<HTMLInputElement>) => {
     const archivo = e.target.files?.[0];
     if (!archivo) return;
@@ -594,88 +623,81 @@ export default function App() {
       const imgTemp = new Image();
       imgTemp.onload = () => {
         const canvas = document.createElement("canvas");
-        const maxLado = 700;
+        const maxLado = 600;
         const escala = Math.min(1, maxLado / Math.max(imgTemp.width, imgTemp.height));
         canvas.width = imgTemp.width * escala;
         canvas.height = imgTemp.height * escala;
         const ctx = canvas.getContext("2d");
         ctx?.drawImage(imgTemp, 0, 0, canvas.width, canvas.height);
-        setAdminPerroFoto(canvas.toDataURL("image/jpeg", 0.85));
+        setAdminPerroFoto(canvas.toDataURL("image/jpeg", 0.75));
       };
       imgTemp.src = evento.target?.result as string;
     };
     reader.readAsDataURL(archivo);
   };
 
-  const guardarPerroAdmin = (e: FormEvent) => {
+  const guardarPerroAdmin = async (e: FormEvent) => {
     e.preventDefault();
     if (!adminPerroFoto) {
       mostrarToast("Selecciona una fotografía del perrito.");
       return;
     }
 
-    if (perroEditandoId !== null) {
-      setPerritos((prev) =>
-        prev.map((p) =>
-          p.id === perroEditandoId
-            ? {
-                ...p,
-                nombre: adminPerroNombre.trim(),
-                tamano: adminPerroTamano,
-                edad: adminPerroEdad,
-                genero: adminPerroGenero,
-                estado: adminPerroEstado,
-                vacunado: adminPerroVacunado,
-                esterilizado: adminPerroEsterilizado,
-                descripcion: adminPerroDesc.trim(),
-                foto: adminPerroFoto,
-              }
-            : p
-        )
-      );
-      mostrarToast(`Ficha de ${adminPerroNombre} actualizada ✅`);
-    } else {
-      const nuevo: Perrito = {
-        id: Date.now(),
-        nombre: adminPerroNombre.trim(),
-        tamano: adminPerroTamano,
-        edad: adminPerroEdad,
-        genero: adminPerroGenero,
-        estado: adminPerroEstado,
-        vacunado: adminPerroVacunado,
-        esterilizado: adminPerroEsterilizado,
-        descripcion: adminPerroDesc.trim(),
-        foto: adminPerroFoto,
-      };
-      setPerritos((prev) => [nuevo, ...prev]);
-      mostrarToast(`¡${nuevo.nombre} publicado en el catálogo! 🐾`);
-    }
+    const idFinal = perroEditandoId !== null ? perroEditandoId : Date.now();
+    const datosPerro: Perrito = {
+      id: idFinal,
+      nombre: adminPerroNombre.trim(),
+      tamano: adminPerroTamano,
+      edad: adminPerroEdad,
+      genero: adminPerroGenero,
+      estado: adminPerroEstado,
+      vacunado: adminPerroVacunado,
+      esterilizado: adminPerroEsterilizado,
+      descripcion: adminPerroDesc.trim(),
+      foto: adminPerroFoto,
+    };
 
-    setModalPerroAdminAbierto(false);
+    try {
+      await setDoc(doc(db, "perritos", String(idFinal)), datosPerro);
+      mostrarToast(
+        perroEditandoId !== null
+          ? `Ficha de ${datosPerro.nombre} actualizada en la nube ✅`
+          : `¡${datosPerro.nombre} publicado para todos los dispositivos! 🐾`
+      );
+      setModalPerroAdminAbierto(false);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("Error al guardar. Intenta con una foto más ligera.");
+    }
   };
 
-  const eliminarPerroAdmin = (perro: Perrito) => {
-    if (perritos.length <= 1) {
-      mostrarToast("Debe quedar al menos un perrito en el catálogo.");
-      return;
-    }
+  const eliminarPerroAdmin = async (perro: Perrito) => {
     const confirmar = window.confirm(
       `¿Seguro que deseas eliminar la ficha de ${perro.nombre}?`
     );
     if (!confirmar) return;
-    setPerritos((prev) => prev.filter((p) => p.id !== perro.id));
-    mostrarToast(`Se eliminó la ficha de ${perro.nombre}.`);
+
+    try {
+      await deleteDoc(doc(db, "perritos", String(perro.id)));
+      mostrarToast(`Se eliminó la ficha de ${perro.nombre}.`);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo eliminar la ficha.");
+    }
   };
 
-  const cambiarEstadoPerroRapido = (id: number, nuevoEstado: EstadoPerrito) => {
-    setPerritos((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, estado: nuevoEstado } : p))
-    );
-    mostrarToast(`Estado del perrito actualizado a "${nuevoEstado}".`);
+  const cambiarEstadoPerroRapido = async (id: number, nuevoEstado: EstadoPerrito) => {
+    try {
+      await updateDoc(doc(db, "perritos", String(id)), { estado: nuevoEstado });
+      mostrarToast(`Estado del perrito actualizado a "${nuevoEstado}".`);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("Error al actualizar el estado.");
+    }
   };
 
-  // Regla de negocio: actualizar estado de solicitud sincroniza automáticamente al perrito
-  const actualizarSolicitudAdmin = (
+  // Regla de negocio: actualizar solicitud sincroniza al perrito en Firestore
+  const actualizarSolicitudAdmin = async (
     solicitud: SolicitudAdopcion,
     nuevoEstado: EstadoSolicitud
   ) => {
@@ -684,72 +706,88 @@ export default function App() {
         ? notasTemporales[solicitud.folio]
         : solicitud.notaAdmin;
 
-    const solicitudesActualizadas = solicitudes.map((s) =>
-      s.folio === solicitud.folio
-        ? { ...s, estado: nuevoEstado, notaAdmin: notaActualizada }
-        : s
-    );
-    setSolicitudes(solicitudesActualizadas);
+    try {
+      await updateDoc(doc(db, "solicitudes", solicitud.folio), {
+        estado: nuevoEstado,
+        notaAdmin: notaActualizada,
+      });
 
-    // Sincronización automática del estado del perrito
-    if (nuevoEstado === "En Revisión") {
-      setPerritos((prev) =>
-        prev.map((p) =>
-          p.id === solicitud.perritoId && p.estado === "Disponible"
-            ? { ...p, estado: "En proceso" }
-            : p
-        )
-      );
-    } else if (nuevoEstado === "Aprobada") {
-      setPerritos((prev) =>
-        prev.map((p) =>
-          p.id === solicitud.perritoId ? { ...p, estado: "Adoptado" } : p
-        )
-      );
-    } else if (nuevoEstado === "Rechazada") {
-      const hayOtraActiva = solicitudesActualizadas.some(
-        (s) =>
-          s.perritoId === solicitud.perritoId &&
-          s.folio !== solicitud.folio &&
-          (s.estado === "En Revisión" || s.estado === "Aprobada")
-      );
-      if (!hayOtraActiva) {
-        setPerritos((prev) =>
-          prev.map((p) =>
-            p.id === solicitud.perritoId ? { ...p, estado: "Disponible" } : p
-          )
-        );
+      const perroExiste = perritos.some((p) => p.id === solicitud.perritoId);
+      if (perroExiste) {
+        if (nuevoEstado === "En Revisión") {
+          const perroActual = perritos.find((p) => p.id === solicitud.perritoId);
+          if (perroActual?.estado === "Disponible") {
+            await updateDoc(doc(db, "perritos", String(solicitud.perritoId)), {
+              estado: "En proceso",
+            });
+          }
+        } else if (nuevoEstado === "Aprobada") {
+          await updateDoc(doc(db, "perritos", String(solicitud.perritoId)), {
+            estado: "Adoptado",
+          });
+        } else if (nuevoEstado === "Rechazada") {
+          const hayOtraActiva = solicitudes.some(
+            (s) =>
+              s.perritoId === solicitud.perritoId &&
+              s.folio !== solicitud.folio &&
+              (s.estado === "En Revisión" || s.estado === "Aprobada")
+          );
+          if (!hayOtraActiva) {
+            await updateDoc(doc(db, "perritos", String(solicitud.perritoId)), {
+              estado: "Disponible",
+            });
+          }
+        }
       }
-    }
 
-    mostrarToast(`Solicitud ${solicitud.folio} actualizada a "${nuevoEstado}".`);
+      mostrarToast(`Solicitud ${solicitud.folio} actualizada a "${nuevoEstado}".`);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo actualizar la solicitud.");
+    }
   };
 
-  const guardarSoloNotaAdmin = (folio: string) => {
+  const guardarSoloNotaAdmin = async (folio: string) => {
     const nota = notasTemporales[folio];
     if (nota === undefined) return;
-    setSolicitudes((prev) =>
-      prev.map((s) => (s.folio === folio ? { ...s, notaAdmin: nota } : s))
-    );
-    mostrarToast(`Nota guardada para el folio ${folio} 📝`);
+    try {
+      await updateDoc(doc(db, "solicitudes", folio), { notaAdmin: nota });
+      mostrarToast(`Nota guardada para el folio ${folio} 📝`);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo guardar la nota.");
+    }
   };
 
-  const cambiarEstadoVisitaAdmin = (id: number, estado: EstadoVisita) => {
-    setVisitas((prev) => prev.map((v) => (v.id === id ? { ...v, estado } : v)));
-    mostrarToast(`Visita marcada como "${estado}".`);
+  const cambiarEstadoVisitaAdmin = async (id: number, estado: EstadoVisita) => {
+    try {
+      await updateDoc(doc(db, "visitas", String(id)), { estado });
+      mostrarToast(`Visita marcada como "${estado}".`);
+    } catch (err) {
+      console.error(err);
+      mostrarToast("Error al actualizar la visita.");
+    }
   };
 
-  const toggleContactadoEspera = (id: number) => {
-    setFilaEspera((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, contactado: !item.contactado } : item
-      )
-    );
+  const toggleContactadoEspera = async (item: RegistroEspera) => {
+    try {
+      await updateDoc(doc(db, "filaEspera", String(item.id)), {
+        contactado: !item.contactado,
+      });
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo actualizar el registro.");
+    }
   };
 
-  const eliminarEspera = (id: number) => {
-    setFilaEspera((prev) => prev.filter((item) => item.id !== id));
-    mostrarToast("Registro eliminado de la fila de espera.");
+  const eliminarEspera = async (id: number) => {
+    try {
+      await deleteDoc(doc(db, "filaEspera", String(id)));
+      mostrarToast("Registro eliminado de la fila de espera.");
+    } catch (err) {
+      console.error(err);
+      mostrarToast("No se pudo eliminar el registro.");
+    }
   };
 
   const claseEstadoPerro = (estado: EstadoPerrito) => {
@@ -763,7 +801,7 @@ export default function App() {
       {/* Cinta decorativa superior */}
       <div className={styles.pawTrailTop} aria-hidden="true">
         {rol === "admin" ? (
-          <span>🛡️ PANEL DE ADMINISTRACIÓN • GESTIÓN DEL REFUGIO ADOGTAME 🐾</span>
+          <span>🛡️ PANEL DE ADMINISTRACIÓN • CONECTADO EN VIVO CON FIREBASE 🐾</span>
         ) : (
           <>
             <span>🐾</span><span>🦴</span><span>🐾</span><span>🧡</span>
@@ -772,7 +810,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Barra de navegación adaptable al rol */}
+      {/* Barra de navegación */}
       <header className={`${styles.navbar} ${rol === "admin" ? styles.navbarAdmin : ""}`}>
         <div
           className={styles.brand}
@@ -847,6 +885,14 @@ export default function App() {
       </header>
 
       <main className={styles.container}>
+        {/* Aviso si falta configurar Firebase */}
+        {errorFirebase && (
+          <div className={styles.adminNoteBox} style={{ marginBottom: "18px" }}>
+            <strong>⚠️ Aviso de conexión:</strong>
+            <p>{errorFirebase}</p>
+          </div>
+        )}
+
         {/* ===================================================== */}
         {/*                  VISTAS DE USUARIO                    */}
         {/* ===================================================== */}
@@ -863,69 +909,83 @@ export default function App() {
                     <div>
                       <div className={styles.sectionHeader}>
                         <h2>🐾 Perritos buscando hogar</h2>
-                        <div className={styles.carouselControls}>
-                          <button
-                            className={styles.iconBtn}
-                            aria-label="Anterior"
-                            onClick={() =>
-                              setIndiceCarrusel(
-                                (prev) =>
-                                  (prev - 1 + listaCarrusel.length) % listaCarrusel.length
-                              )
-                            }
-                          >
-                            ◀
-                          </button>
-                          <button
-                            className={styles.iconBtn}
-                            aria-label="Siguiente"
-                            onClick={() =>
-                              setIndiceCarrusel((prev) => (prev + 1) % listaCarrusel.length)
-                            }
-                          >
-                            ▶
-                          </button>
-                        </div>
+                        {listaCarrusel.length > 1 && (
+                          <div className={styles.carouselControls}>
+                            <button
+                              className={styles.iconBtn}
+                              aria-label="Anterior"
+                              onClick={() =>
+                                setIndiceCarrusel(
+                                  (prev) =>
+                                    (prev - 1 + listaCarrusel.length) % listaCarrusel.length
+                                )
+                              }
+                            >
+                              ◀
+                            </button>
+                            <button
+                              className={styles.iconBtn}
+                              aria-label="Siguiente"
+                              onClick={() =>
+                                setIndiceCarrusel((prev) => (prev + 1) % listaCarrusel.length)
+                              }
+                            >
+                              ▶
+                            </button>
+                          </div>
+                        )}
                       </div>
 
-                      <article className={styles.carouselCard}>
-                        <div className={styles.carouselImgFrame}>
-                          <span
-                            className={`${styles.statusBadge} ${claseEstadoPerro(
-                              perroCarrusel.estado
-                            )}`}
-                          >
-                            {perroCarrusel.estado}
-                          </span>
-                          <img
-                            src={perroCarrusel.foto}
-                            alt={perroCarrusel.nombre}
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src = crearImagenRespaldo(perroCarrusel.nombre);
-                            }}
-                          />
+                      {cargandoNube ? (
+                        <div className={styles.emptyState}>
+                          Cargando perritos desde Firebase... 🐾
                         </div>
-                        <div className={styles.carouselBody}>
-                          <div>
-                            <h3>{perroCarrusel.nombre}</h3>
-                            <div className={styles.tagsRow}>
-                              <span className={styles.tag}>{perroCarrusel.tamano}</span>
-                              <span className={styles.tag}>{perroCarrusel.edad}</span>
-                              <span className={styles.tag}>{perroCarrusel.genero}</span>
-                            </div>
-                            <p>{perroCarrusel.descripcion}</p>
+                      ) : perroCarrusel ? (
+                        <article className={styles.carouselCard}>
+                          <div className={styles.carouselImgFrame}>
+                            <span
+                              className={`${styles.statusBadge} ${claseEstadoPerro(
+                                perroCarrusel.estado
+                              )}`}
+                            >
+                              {perroCarrusel.estado}
+                            </span>
+                            <img
+                              src={perroCarrusel.foto}
+                              alt={perroCarrusel.nombre}
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = crearImagenRespaldo(perroCarrusel.nombre);
+                              }}
+                            />
                           </div>
-                          <button
-                            className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
-                            onClick={() => seleccionarYAdoptar(perroCarrusel)}
-                          >
-                            {perroCarrusel.estado === "Adoptado"
-                              ? "Unirme a fila de espera"
-                              : "Quiero adogtarlo"}
-                          </button>
+                          <div className={styles.carouselBody}>
+                            <div>
+                              <h3>{perroCarrusel.nombre}</h3>
+                              <div className={styles.tagsRow}>
+                                <span className={styles.tag}>{perroCarrusel.tamano}</span>
+                                <span className={styles.tag}>{perroCarrusel.edad}</span>
+                                <span className={styles.tag}>{perroCarrusel.genero}</span>
+                              </div>
+                              <p>{perroCarrusel.descripcion}</p>
+                            </div>
+                            <button
+                              className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
+                              onClick={() => seleccionarYAdoptar(perroCarrusel)}
+                            >
+                              {perroCarrusel.estado === "Adoptado"
+                                ? "Unirme a fila de espera"
+                                : "Quiero adogtarlo"}
+                            </button>
+                          </div>
+                        </article>
+                      ) : (
+                        <div className={styles.emptyState}>
+                          Aún no hay perritos registrados en la base de datos. Ingresa al
+                          botón <strong>🛡️ Admin</strong> para cargar los perritos iniciales o
+                          subir los tuyos.
                         </div>
-                      </article>
+                      )}
                     </div>
 
                     {/* Datos rápidos de entrega y compromiso */}
@@ -1155,7 +1215,9 @@ export default function App() {
 
                 <div className={styles.galeriaLayout}>
                   <div className={styles.dogsGrid}>
-                    {perritosFiltrados.length === 0 ? (
+                    {cargandoNube ? (
+                      <div className={styles.emptyState}>Cargando catálogo... 🐾</div>
+                    ) : perritosFiltrados.length === 0 ? (
                       <div className={styles.emptyState}>
                         No hay perritos que coincidan con esos filtros.
                       </div>
@@ -1164,7 +1226,9 @@ export default function App() {
                         <article
                           key={p.id}
                           className={`${styles.dogCard} ${
-                            p.id === perritoSeleccionado.id ? styles.selected : ""
+                            perritoSeleccionado && p.id === perritoSeleccionado.id
+                              ? styles.selected
+                              : ""
                           } ${p.estado === "Adoptado" ? styles.dogCardAdopted : ""}`}
                           onClick={() => seleccionarPerrito(p)}
                         >
@@ -1224,24 +1288,34 @@ export default function App() {
                       className={`${styles.panelCard} ${styles.actionsBox} ${styles.decoratedCard}`}
                     >
                       <div className={styles.cornerDeco} aria-hidden="true">💛</div>
-                      <h3>Conoce a {perritoSeleccionado.nombre}</h3>
-                      <span
-                        className={`${styles.badgeMiel}`}
-                        style={{ alignSelf: "flex-start" }}
-                      >
-                        Estado: {perritoSeleccionado.estado}
-                      </span>
+                      <h3>
+                        {perritoSeleccionado
+                          ? `Conoce a ${perritoSeleccionado.nombre}`
+                          : "Selecciona un perrito"}
+                      </h3>
+                      {perritoSeleccionado && (
+                        <span
+                          className={styles.badgeMiel}
+                          style={{ alignSelf: "flex-start" }}
+                        >
+                          Estado: {perritoSeleccionado.estado}
+                        </span>
+                      )}
                       <button
                         className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw} ${styles.fullWidth}`}
-                        disabled={perritoSeleccionado.estado === "Adoptado"}
+                        disabled={
+                          !perritoSeleccionado ||
+                          perritoSeleccionado.estado === "Adoptado"
+                        }
                         onClick={() => navegarUsuario("formulario")}
                       >
-                        {perritoSeleccionado.estado === "Adoptado"
+                        {perritoSeleccionado?.estado === "Adoptado"
                           ? "Ya encontró hogar"
                           : "Adógtame"}
                       </button>
                       <button
                         className={`${styles.btn} ${styles.btnAccent} ${styles.btnPaw} ${styles.fullWidth}`}
+                        disabled={!perritoSeleccionado}
                         onClick={() => setModalVisitaAbierto(true)}
                       >
                         Agendar visita
@@ -1400,117 +1474,133 @@ export default function App() {
                   <div className={styles.cornerDeco} aria-hidden="true">🐾</div>
                   <h2>Solicitud de Adopción</h2>
 
-                  <div className={styles.selectedDogBanner}>
-                    <div className={styles.bannerImgFrame}>
-                      <img
-                        src={perritoSeleccionado.foto}
-                        alt={perritoSeleccionado.nombre}
-                        onError={(e) => {
-                          e.currentTarget.onerror = null;
-                          e.currentTarget.src = crearImagenRespaldo(perritoSeleccionado.nombre);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <span className={styles.badgeMiel}>
-                        Perrito seleccionado • {perritoSeleccionado.estado}
-                      </span>
-                      <h3>{perritoSeleccionado.nombre}</h3>
-                      <p>{perritoSeleccionado.descripcion}</p>
-                    </div>
-                  </div>
+                  {perritoSeleccionado ? (
+                    <>
+                      <div className={styles.selectedDogBanner}>
+                        <div className={styles.bannerImgFrame}>
+                          <img
+                            src={perritoSeleccionado.foto}
+                            alt={perritoSeleccionado.nombre}
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src = crearImagenRespaldo(
+                                perritoSeleccionado.nombre
+                              );
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <span className={styles.badgeMiel}>
+                            Perrito seleccionado • {perritoSeleccionado.estado}
+                          </span>
+                          <h3>{perritoSeleccionado.nombre}</h3>
+                          <p>{perritoSeleccionado.descripcion}</p>
+                        </div>
+                      </div>
 
-                  <form onSubmit={enviarAdopcion}>
-                    <div className={styles.formGrid}>
-                      <div className={styles.field}>
-                        <label htmlFor="input-nombre">Nombre completo *</label>
-                        <input
-                          id="input-nombre"
-                          type="text"
-                          required
-                          placeholder="Ej. Mariana López"
-                          value={formAdopcion.nombre}
-                          onChange={(e) =>
-                            setFormAdopcion({ ...formAdopcion, nombre: e.target.value })
-                          }
-                        />
-                      </div>
-                      <div className={styles.field}>
-                        <label htmlFor="input-correo">Correo electrónico *</label>
-                        <input
-                          id="input-correo"
-                          type="email"
-                          required
-                          placeholder="correo@ejemplo.com"
-                          value={formAdopcion.correo}
-                          onChange={(e) =>
-                            setFormAdopcion({ ...formAdopcion, correo: e.target.value })
-                          }
-                        />
-                      </div>
-                      <div className={styles.field}>
-                        <label htmlFor="input-telefono">Teléfono / WhatsApp *</label>
-                        <input
-                          id="input-telefono"
-                          type="tel"
-                          required
-                          placeholder="777 555 1234"
-                          value={formAdopcion.telefono}
-                          onChange={(e) =>
-                            setFormAdopcion({ ...formAdopcion, telefono: e.target.value })
-                          }
-                        />
-                      </div>
-                      <div className={styles.field}>
-                        <label htmlFor="input-colonia">Colonia / Ciudad *</label>
-                        <input
-                          id="input-colonia"
-                          type="text"
-                          required
-                          placeholder="Ej. Centro, Cuautla"
-                          value={formAdopcion.colonia}
-                          onChange={(e) =>
-                            setFormAdopcion({ ...formAdopcion, colonia: e.target.value })
-                          }
-                        />
-                      </div>
-                    </div>
+                      <form onSubmit={enviarAdopcion}>
+                        <div className={styles.formGrid}>
+                          <div className={styles.field}>
+                            <label htmlFor="input-nombre">Nombre completo *</label>
+                            <input
+                              id="input-nombre"
+                              type="text"
+                              required
+                              placeholder="Ej. Mariana López"
+                              value={formAdopcion.nombre}
+                              onChange={(e) =>
+                                setFormAdopcion({ ...formAdopcion, nombre: e.target.value })
+                              }
+                            />
+                          </div>
+                          <div className={styles.field}>
+                            <label htmlFor="input-correo">Correo electrónico *</label>
+                            <input
+                              id="input-correo"
+                              type="email"
+                              required
+                              placeholder="correo@ejemplo.com"
+                              value={formAdopcion.correo}
+                              onChange={(e) =>
+                                setFormAdopcion({ ...formAdopcion, correo: e.target.value })
+                              }
+                            />
+                          </div>
+                          <div className={styles.field}>
+                            <label htmlFor="input-telefono">Teléfono / WhatsApp *</label>
+                            <input
+                              id="input-telefono"
+                              type="tel"
+                              required
+                              placeholder="777 555 1234"
+                              value={formAdopcion.telefono}
+                              onChange={(e) =>
+                                setFormAdopcion({
+                                  ...formAdopcion,
+                                  telefono: e.target.value,
+                                })
+                              }
+                            />
+                          </div>
+                          <div className={styles.field}>
+                            <label htmlFor="input-colonia">Colonia / Ciudad *</label>
+                            <input
+                              id="input-colonia"
+                              type="text"
+                              required
+                              placeholder="Ej. Centro, Cuautla"
+                              value={formAdopcion.colonia}
+                              onChange={(e) =>
+                                setFormAdopcion({ ...formAdopcion, colonia: e.target.value })
+                              }
+                            />
+                          </div>
+                        </div>
 
-                    <div className={styles.field}>
-                      <label htmlFor="input-estilo-vida">
-                        Descripción de hogar y estilo de vida *
-                      </label>
-                      <textarea
-                        id="input-estilo-vida"
-                        rows={4}
-                        required
-                        placeholder="Cuéntanos si vives en casa o departamento, si tienes patio o mascotas y cuánto tiempo pasarás con él..."
-                        value={formAdopcion.estiloVida}
-                        onChange={(e) =>
-                          setFormAdopcion({ ...formAdopcion, estiloVida: e.target.value })
-                        }
-                      />
-                    </div>
+                        <div className={styles.field}>
+                          <label htmlFor="input-estilo-vida">
+                            Descripción de hogar y estilo de vida *
+                          </label>
+                          <textarea
+                            id="input-estilo-vida"
+                            rows={4}
+                            required
+                            placeholder="Cuéntanos si vives en casa o departamento, si tienes patio o mascotas y cuánto tiempo pasarás con él..."
+                            value={formAdopcion.estiloVida}
+                            onChange={(e) =>
+                              setFormAdopcion({
+                                ...formAdopcion,
+                                estiloVida: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
 
-                    <div className={styles.formFooter}>
-                      <div className={styles.formButtons}>
-                        <button
-                          type="button"
-                          className={`${styles.btn} ${styles.btnAccent} ${styles.btnPaw}`}
-                          onClick={guardarBorrador}
-                        >
-                          Guardar borrador
-                        </button>
-                        <button
-                          type="submit"
-                          className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
-                        >
-                          Enviar solicitud
-                        </button>
-                      </div>
-                      <div className={styles.pawHeartBadge} aria-hidden="true">🐾💛</div>
+                        <div className={styles.formFooter}>
+                          <div className={styles.formButtons}>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnAccent} ${styles.btnPaw}`}
+                              onClick={guardarBorrador}
+                            >
+                              Guardar borrador
+                            </button>
+                            <button
+                              type="submit"
+                              className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
+                            >
+                              Enviar solicitud
+                            </button>
+                          </div>
+                          <div className={styles.pawHeartBadge} aria-hidden="true">🐾💛</div>
+                        </div>
+                      </form>
+                    </>
+                  ) : (
+                    <div className={styles.emptyState} style={{ marginTop: "16px" }}>
+                      No hay perritos disponibles en este momento. Revisa la galería primero.
                     </div>
-                  </form>
+                  )}
                 </div>
               </section>
             )}
@@ -1521,11 +1611,10 @@ export default function App() {
                 <div
                   className={`${styles.panelCard} ${styles.trackingCard} ${styles.decoratedCard}`}
                 >
-                  {/* Buscador por folio */}
                   <form onSubmit={buscarPorFolio} className={styles.trackingSearchBox}>
                     <input
                       type="text"
-                      placeholder="Buscar por folio (ej. ADG-1001)"
+                      placeholder="Buscar por folio (ej. ADG-12345)"
                       value={busquedaFolio}
                       onChange={(e) => setBusquedaFolio(e.target.value)}
                     />
@@ -1537,11 +1626,10 @@ export default function App() {
                     </button>
                   </form>
 
-                  {/* Accesos rápidos a solicitudes registradas */}
                   {solicitudes.length > 0 && (
                     <div className={styles.trackingListChips}>
                       <small>Trámites recientes:</small>
-                      {solicitudes.map((s) => (
+                      {solicitudes.slice(0, 6).map((s) => (
                         <button
                           key={s.folio}
                           type="button"
@@ -1581,7 +1669,6 @@ export default function App() {
                         <div className={styles.trackingPaw}>🐾</div>
                       </div>
 
-                      {/* Línea de tiempo sincronizada con el Administrador */}
                       <div className={styles.timeline}>
                         <div className={`${styles.step} ${styles.completed}`}>
                           <div className={styles.stepCircle}>✓</div>
@@ -1646,7 +1733,6 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Nota escrita por el Administrador */}
                       {solicitudEnSeguimiento.notaAdmin && (
                         <div className={styles.adminNoteBox}>
                           <strong>💬 Mensaje del Refugio:</strong>
@@ -1656,11 +1742,10 @@ export default function App() {
                     </>
                   ) : (
                     <div className={styles.emptyState}>
-                      Aún no tienes solicitudes enviadas. Ve a la galería y elige a tu perrito.
+                      Aún no hay solicitudes enviadas. Ve a la galería y elige a tu perrito.
                     </div>
                   )}
 
-                  {/* Visitas agendadas */}
                   {visitas.length > 0 && (
                     <div className={styles.visitSummaryBox}>
                       <h3>📅 Visitas agendadas</h3>
@@ -1697,26 +1782,34 @@ export default function App() {
         {/* ===================================================== */}
         {rol === "admin" && (
           <section className={styles.viewFade}>
-            {/* SUBVISTA ADMIN 1: RESUMEN (DASHBOARD) */}
+            {/* SUBVISTA ADMIN 1: RESUMEN */}
             {vistaAdmin === "resumen" && (
               <>
                 <div className={styles.adminHeaderBar}>
                   <div>
                     <h2>🛡️ Panel de Control del Refugio</h2>
                     <p className={styles.subtitleText}>
-                      Supervisa el estado del catálogo, aprueba adopciones y gestiona visitas
-                      en tiempo real.
+                      Todos los cambios se sincronizan en vivo con todos los celulares conectados.
                     </p>
                   </div>
-                  <button
-                    className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
-                    onClick={abrirModalCrearPerro}
-                  >
-                    + Nuevo perrito
-                  </button>
+                  <div className={styles.adminItemActions}>
+                    {perritos.length === 0 && (
+                      <button
+                        className={`${styles.btn} ${styles.btnAccent}`}
+                        onClick={cargarPerritosIniciales}
+                      >
+                        ✨ Cargar 4 perritos iniciales
+                      </button>
+                    )}
+                    <button
+                      className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
+                      onClick={abrirModalCrearPerro}
+                    >
+                      + Nuevo perrito
+                    </button>
+                  </div>
                 </div>
 
-                {/* Tarjetas KPI */}
                 <div className={styles.kpiGrid}>
                   <div className={styles.kpiCard}>
                     <span className={styles.kpiValue}>{kpis.disponibles}</span>
@@ -1745,7 +1838,6 @@ export default function App() {
                 </div>
 
                 <div className={styles.adminGridTwo}>
-                  {/* Solicitudes recientes */}
                   <div className={`${styles.panelCard} ${styles.decoratedCard}`}>
                     <div className={styles.sectionHeader}>
                       <h3>📝 Últimas solicitudes</h3>
@@ -1757,23 +1849,26 @@ export default function App() {
                       </button>
                     </div>
                     <div className={styles.adminList}>
-                      {solicitudes.slice(0, 3).map((s) => (
-                        <div key={s.folio} className={styles.adminItemCard}>
-                          <div className={styles.adminItemTop}>
-                            <strong>
-                              {s.folio} • {s.solicitante}
-                            </strong>
-                            <span className={styles.tag}>{s.estado}</span>
+                      {solicitudes.length === 0 ? (
+                        <div className={styles.emptyState}>Sin solicitudes todavía.</div>
+                      ) : (
+                        solicitudes.slice(0, 3).map((s) => (
+                          <div key={s.folio} className={styles.adminItemCard}>
+                            <div className={styles.adminItemTop}>
+                              <strong>
+                                {s.folio} • {s.solicitante}
+                              </strong>
+                              <span className={styles.tag}>{s.estado}</span>
+                            </div>
+                            <small className={styles.adminItemMeta}>
+                              Perrito: {s.perritoNombre} • Fecha: {s.fechaCreacion}
+                            </small>
                           </div>
-                          <small className={styles.adminItemMeta}>
-                            Perrito: {s.perritoNombre} • Fecha: {s.fechaCreacion}
-                          </small>
-                        </div>
-                      ))}
+                        ))
+                      )}
                     </div>
                   </div>
 
-                  {/* Visitas próximas */}
                   <div className={`${styles.panelCard} ${styles.decoratedCard}`}>
                     <div className={styles.sectionHeader}>
                       <h3>📅 Próximas visitas</h3>
@@ -1785,26 +1880,30 @@ export default function App() {
                       </button>
                     </div>
                     <div className={styles.adminList}>
-                      {visitas.slice(0, 3).map((v) => (
-                        <div key={v.id} className={styles.adminItemCard}>
-                          <div className={styles.adminItemTop}>
-                            <strong>
-                              {v.visitante} → {v.perritoNombre}
-                            </strong>
-                            <span className={styles.tag}>{v.estado}</span>
+                      {visitas.length === 0 ? (
+                        <div className={styles.emptyState}>Sin visitas agendadas.</div>
+                      ) : (
+                        visitas.slice(0, 3).map((v) => (
+                          <div key={v.id} className={styles.adminItemCard}>
+                            <div className={styles.adminItemTop}>
+                              <strong>
+                                {v.visitante} → {v.perritoNombre}
+                              </strong>
+                              <span className={styles.tag}>{v.estado}</span>
+                            </div>
+                            <small className={styles.adminItemMeta}>
+                              {v.fecha} a las {v.hora} hrs • Tel: {v.telefono}
+                            </small>
                           </div>
-                          <small className={styles.adminItemMeta}>
-                            {v.fecha} a las {v.hora} hrs • Tel: {v.telefono}
-                          </small>
-                        </div>
-                      ))}
+                        ))
+                      )}
                     </div>
                   </div>
                 </div>
               </>
             )}
 
-            {/* SUBVISTA ADMIN 2: GESTIÓN DE PERRITOS (CRUD) */}
+            {/* SUBVISTA ADMIN 2: GESTIÓN DE PERRITOS */}
             {vistaAdmin === "perritos" && (
               <>
                 <div className={styles.adminHeaderBar}>
@@ -1814,76 +1913,93 @@ export default function App() {
                       Agrega nuevas mascotas, edita su información o actualiza su disponibilidad.
                     </p>
                   </div>
-                  <button
-                    className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
-                    onClick={abrirModalCrearPerro}
-                  >
-                    + Subir nuevo perrito
-                  </button>
+                  <div className={styles.adminItemActions}>
+                    {perritos.length === 0 && (
+                      <button
+                        className={`${styles.btn} ${styles.btnAccent}`}
+                        onClick={cargarPerritosIniciales}
+                      >
+                        ✨ Cargar 4 perritos iniciales
+                      </button>
+                    )}
+                    <button
+                      className={`${styles.btn} ${styles.btnPrimary} ${styles.btnPaw}`}
+                      onClick={abrirModalCrearPerro}
+                    >
+                      + Subir nuevo perrito
+                    </button>
+                  </div>
                 </div>
 
                 <div className={styles.adminList}>
-                  {perritos.map((p) => (
-                    <div key={p.id} className={`${styles.panelCard} ${styles.adminDogRow}`}>
-                      <div className={styles.adminDogThumb}>
-                        <img
-                          src={p.foto}
-                          alt={p.nombre}
-                          onError={(e) => {
-                            e.currentTarget.onerror = null;
-                            e.currentTarget.src = crearImagenRespaldo(p.nombre);
-                          }}
-                        />
-                      </div>
-
-                      <div className={styles.adminDogInfo}>
-                        <div className={styles.adminItemTop}>
-                          <h3>{p.nombre}</h3>
-                          <span className={`${styles.tag} ${claseEstadoPerro(p.estado)}`}>
-                            {p.estado}
-                          </span>
-                        </div>
-                        <p className={styles.subtitleText}>{p.descripcion}</p>
-                        <div className={styles.tagsRow}>
-                          <span className={styles.tag}>{p.tamano}</span>
-                          <span className={styles.tag}>{p.edad}</span>
-                          <span className={styles.tag}>{p.genero}</span>
-                          {p.vacunado && <span className={styles.healthChip}>💉 Vacunado</span>}
-                          {p.esterilizado && (
-                            <span className={styles.healthChip}>✂️ Esterilizado</span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className={styles.adminDogControls}>
-                        <select
-                          aria-label={`Estado de ${p.nombre}`}
-                          value={p.estado}
-                          onChange={(e) =>
-                            cambiarEstadoPerroRapido(p.id, e.target.value as EstadoPerrito)
-                          }
-                        >
-                          <option value="Disponible">Disponible</option>
-                          <option value="En proceso">En proceso</option>
-                          <option value="Adoptado">Adoptado</option>
-                        </select>
-                        <div className={styles.adminItemActions}>
-                          <button
-                            className={`${styles.btn} ${styles.btnAccent} ${styles.btnSm}`}
-                            onClick={() => abrirModalEditarPerro(p)}
-                          >
-                            ✏️ Editar
-                          </button>
-                          <button
-                            className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
-                            onClick={() => eliminarPerroAdmin(p)}
-                          >
-                            🗑️ Eliminar
-                          </button>
-                        </div>
-                      </div>
+                  {perritos.length === 0 ? (
+                    <div className={styles.emptyState}>
+                      Tu catálogo en Firebase está vacío. Sube tu primer perrito o usa el botón
+                      "Cargar 4 perritos iniciales".
                     </div>
-                  ))}
+                  ) : (
+                    perritos.map((p) => (
+                      <div key={p.id} className={`${styles.panelCard} ${styles.adminDogRow}`}>
+                        <div className={styles.adminDogThumb}>
+                          <img
+                            src={p.foto}
+                            alt={p.nombre}
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src = crearImagenRespaldo(p.nombre);
+                            }}
+                          />
+                        </div>
+
+                        <div className={styles.adminDogInfo}>
+                          <div className={styles.adminItemTop}>
+                            <h3>{p.nombre}</h3>
+                            <span className={`${styles.tag} ${claseEstadoPerro(p.estado)}`}>
+                              {p.estado}
+                            </span>
+                          </div>
+                          <p className={styles.subtitleText}>{p.descripcion}</p>
+                          <div className={styles.tagsRow}>
+                            <span className={styles.tag}>{p.tamano}</span>
+                            <span className={styles.tag}>{p.edad}</span>
+                            <span className={styles.tag}>{p.genero}</span>
+                            {p.vacunado && <span className={styles.healthChip}>💉 Vacunado</span>}
+                            {p.esterilizado && (
+                              <span className={styles.healthChip}>✂️ Esterilizado</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className={styles.adminDogControls}>
+                          <select
+                            aria-label={`Estado de ${p.nombre}`}
+                            value={p.estado}
+                            onChange={(e) =>
+                              cambiarEstadoPerroRapido(p.id, e.target.value as EstadoPerrito)
+                            }
+                          >
+                            <option value="Disponible">Disponible</option>
+                            <option value="En proceso">En proceso</option>
+                            <option value="Adoptado">Adoptado</option>
+                          </select>
+                          <div className={styles.adminItemActions}>
+                            <button
+                              className={`${styles.btn} ${styles.btnAccent} ${styles.btnSm}`}
+                              onClick={() => abrirModalEditarPerro(p)}
+                            >
+                              ✏️ Editar
+                            </button>
+                            <button
+                              className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
+                              onClick={() => eliminarPerroAdmin(p)}
+                            >
+                              🗑️ Eliminar
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </>
             )}
@@ -1896,7 +2012,7 @@ export default function App() {
                     <h2>📝 Gestión de Solicitudes de Adopción</h2>
                     <p className={styles.subtitleText}>
                       Al cambiar una solicitud a "En Revisión" o "Aprobada", el estado del
-                      perrito se actualiza automáticamente.
+                      perrito se actualiza automáticamente en la nube.
                     </p>
                   </div>
                   <div className={styles.filterGroup}>
@@ -2000,7 +2116,6 @@ export default function App() {
             {/* SUBVISTA ADMIN 4: VISITAS Y FILA DE ESPERA */}
             {vistaAdmin === "visitas" && (
               <div className={styles.adminGridTwo}>
-                {/* Columna Visitas */}
                 <div className={`${styles.panelCard} ${styles.decoratedCard}`}>
                   <h3>📅 Agenda de Visitas ({visitas.length})</h3>
                   <p className={styles.subtitleText} style={{ marginBottom: "14px" }}>
@@ -2048,7 +2163,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Columna Fila de Espera */}
                 <div className={`${styles.panelCard} ${styles.decoratedCard}`}>
                   <h3>🔔 Fila de Espera ({filaEspera.length})</h3>
                   <p className={styles.subtitleText} style={{ marginBottom: "14px" }}>
@@ -2075,7 +2189,7 @@ export default function App() {
                           <div className={styles.adminItemActions}>
                             <button
                               className={`${styles.btn} ${styles.btnAccent} ${styles.btnSm}`}
-                              onClick={() => toggleContactadoEspera(item.id)}
+                              onClick={() => toggleContactadoEspera(item)}
                             >
                               {item.contactado ? "Marcar pendiente" : "Marcar contactado"}
                             </button>
@@ -2187,7 +2301,7 @@ export default function App() {
       )}
 
       {/* ================= MODAL AGENDAR VISITA ================= */}
-      {modalVisitaAbierto && (
+      {modalVisitaAbierto && perritoSeleccionado && (
         <div
           className={styles.modalBackdrop}
           role="dialog"
@@ -2334,8 +2448,9 @@ export default function App() {
               </button>
             </div>
             <p className={styles.subtitleText} style={{ marginBottom: "14px" }}>
-              Te avisaremos en cuanto <strong>{perritoSeleccionado.nombre}</strong> o un
-              perrito similar esté disponible para adopción.
+              Te avisaremos en cuanto{" "}
+              <strong>{perritoSeleccionado?.nombre || "un perrito"}</strong> o uno similar esté
+              disponible para adopción.
             </p>
             <form onSubmit={registrarFilaEspera} className={styles.modalForm}>
               <div className={styles.field}>
